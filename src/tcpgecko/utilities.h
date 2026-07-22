@@ -1,24 +1,23 @@
 #ifndef TCPGECKO_UTILITIES_H
 #define TCPGECKO_UTILITIES_H
 
-#include "../dynamic_libs/os_functions.h"
-#include "../utils/logger.h"
+#include "utils/logger.h"
 #include "kernel.h"
 #include <stddef.h> /* size_t */
 
-void writeCode(u32 address, u32 instruction) {
-	u32 *pointer = (u32 *) (address + 0xA0000000);
+void writeCode(unsigned int address, unsigned int instruction) {
+	unsigned int *pointer = (unsigned int *) (address + 0xA0000000);
 	*pointer = instruction;
 	DCFlushRange(pointer, 4);
 	ICInvalidateRange(pointer, 4);
 }
 
 void patchFunction(char *function, char *patchBytes, unsigned int patchBytesSize, int functionOffset) {
-	log_print("Patching function...\n");
+	DEBUG_FUNCTION_LINE("Patching function...");
 	void *patchAddress = function + functionOffset;
-	log_printf("Patch address: %p\n", patchAddress);
+	DEBUG_FUNCTION_LINE("Patch address: %p", patchAddress);
 	kernelCopyInt((unsigned char *) patchAddress, (unsigned char *) patchBytes, patchBytesSize);
-	log_print("Successfully patched!\n");
+	DEBUG_FUNCTION_LINE("Successfully patched!");
 }
 
 int memoryCompare(const void *s1, const void *s2, size_t n) {

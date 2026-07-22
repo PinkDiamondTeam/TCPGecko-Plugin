@@ -1,9 +1,7 @@
 #include <stdbool.h>
-#include "../dynamic_libs/os_functions.h"
-#include "../system/exception_handler.h"
-#include "../kernel/syscalls.h"
-#include "../common/common.h"
-#include "../utils/logger.h"
+#include "tcpgecko/libs/system/exception_handler.h"
+#include "tcpgecko/libs/common/common.h"
+#include "utils/logger.h"
 #include "software_breakpoints.h"
 
 #ifndef TCPGECKO_HARDWARE_BREAKPOINTS_H
@@ -27,7 +25,7 @@ static void RegisterDataBreakpointHandler(unsigned char (*breakpointHandler)(OSC
 
 static void DataBreakpoints_Install();
 
-static unsigned char DataBreakpoints_DSIHandler(void *ctx);
+static int DataBreakpoints_DSIHandler(OSContext *ctx);
 
 static unsigned char (*bHandler)(OSContext *ctx);
 
@@ -41,66 +39,66 @@ static inline int getDABRAddress(void *interruptedContext) {
 }
 
 unsigned char basicDABRBreakpointHandler(OSContext *context) {
-	// log_print("Getting DABR address\n");
+	// DEBUG_FUNCTION_LINE("Getting DABR address");
 	int address = getDABRAddress(context);
-	// log_printf("Got DABR address: %08x\n", address);
+	// DEBUG_FUNCTION_LINE("Got DABR address: %08x", address);
 
-	if (OSIsAddressValid((const void *) address)) {
-		// log_printf("Data breakpoint address: %x08\n", address);
+	if (OSIsAddressValid(address)) {
+		// DEBUG_FUNCTION_LINE("Data breakpoint address: %x08", address);
 	} else {
-		// log_printf("Data breakpoint invalid address: %x08\n", address);
+		// DEBUG_FUNCTION_LINE("Data breakpoint invalid address: %x08", address);
 	}
 
 	return 0;
 }
 
 static void SetDataBreakpoint(unsigned int address, bool read, bool write) {
-	// log_print("Before installing...\n");
+	// DEBUG_FUNCTION_LINE("Before installing...");
 	DataBreakpoints_Install();
-	// log_print("After installing...\n");
+	// DEBUG_FUNCTION_LINE("After installing...");
 	RegisterDataBreakpointHandler(basicDABRBreakpointHandler);
-	// log_print("After registering...\n");
+	// DEBUG_FUNCTION_LINE("After registering...");
 
 	unsigned int dabr = address & ~0b00000111; //GCC \o/
-	// log_printf("DABR 1: %08x\n", dabr);
+	// DEBUG_FUNCTION_LINE("DABR 1: %08x", dabr);
 	dabr |= 0b00000100; //enable translation
-	// log_printf("DABR 2: %08x\n", dabr);
+	// DEBUG_FUNCTION_LINE("DABR 2: %08x", dabr);
 	if (read) {
 		dabr |= 0b00000001; //break on read
-		// log_printf("DABR 3: %08x\n", dabr);
+		// DEBUG_FUNCTION_LINE("DABR 3: %08x", dabr);
 	}
 	if (write) {
 		dabr |= 0b00000010; //break on write
-		// log_printf("DABR 4: %08x\n", dabr);
+		// DEBUG_FUNCTION_LINE("DABR 4: %08x", dabr);
 	}
 
-	// log_print("Setting DABR...\n");
+	// DEBUG_FUNCTION_LINE("Setting DABR...");
 	SC0x2D_KernelSetDABR(dabr);
-	// log_print("DABR set!\n");
+	// DEBUG_FUNCTION_LINE("DABR set!");
 }
 
-static unsigned char DataBreakpoints_DSIHandler(void *ctx) {
-	// log_print("DSI handler\n");
+static int DataBreakpoints_DSIHandler(OSContext *ctx) {
+	// DEBUG_FUNCTION_LINE("DSI handler");
 	/*OSContext *context = (OSContext *) ctx;
 	if (context->dsisr & DSISR_DABR_MATCH) {
-		// log_print("Running BP handler\n");
+		// DEBUG_FUNCTION_LINE("Running BP handler");
 		if (bHandler) {
 			return bHandler(context);
 		}
 	}*/
 
-	// log_print("DSI exception\n");
+	// DEBUG_FUNCTION_LINE("DSI exception");
 	return dsi_exception_cb(ctx);
 }
 
 static void DataBreakpoints_Install() {
-	kern_write((void *) (OS_SPECIFICS->addr_KernSyscallTbl1 + (0x2D * 4)), (unsigned int) &KernelSetDABR);
-	kern_write((void *) (OS_SPECIFICS->addr_KernSyscallTbl2 + (0x2D * 4)), (unsigned int) &KernelSetDABR);
-	kern_write((void *) (OS_SPECIFICS->addr_KernSyscallTbl3 + (0x2D * 4)), (unsigned int) &KernelSetDABR);
-	kern_write((void *) (OS_SPECIFICS->addr_KernSyscallTbl4 + (0x2D * 4)), (unsigned int) &KernelSetDABR);
-	kern_write((void *) (OS_SPECIFICS->addr_KernSyscallTbl5 + (0x2D * 4)), (unsigned int) &KernelSetDABR);
+	//kern_write((void *) (OS_SPECIFICS->addr_KernSyscallTbl1 + (0x2D * 4)), (unsigned int) &KernelSetDABR);
+	//kern_write((void *) (OS_SPECIFICS->addr_KernSyscallTbl2 + (0x2D * 4)), (unsigned int) &KernelSetDABR);
+	//kern_write((void *) (OS_SPECIFICS->addr_KernSyscallTbl3 + (0x2D * 4)), (unsigned int) &KernelSetDABR);
+	//kern_write((void *) (OS_SPECIFICS->addr_KernSyscallTbl4 + (0x2D * 4)), (unsigned int) &KernelSetDABR);
+	//kern_write((void *) (OS_SPECIFICS->addr_KernSyscallTbl5 + (0x2D * 4)), (unsigned int) &KernelSetDABR);
 
-	OSSetExceptionCallback((u8) OS_EXCEPTION_DSI, &DataBreakpoints_DSIHandler);
+	OSSetExceptionCallback(OSExceptionType::OS_EXCEPTION_TYPE_DSI, &DataBreakpoints_DSIHandler);
 }
 
 // Special purpose registers
@@ -140,20 +138,20 @@ static inline int getIABRAddress() {
 
 static inline int getIABRMatch(void *interruptedContext) {
 	OSContext *context = (OSContext *) interruptedContext;
-	return (int) context->exception_specific1; // Offset 0x98
+	return (int) context->dar; // Offset 0x98
 }
 
-unsigned char breakPointHandler(void *interruptedContext);
+int breakPointHandler(OSContext *interruptedContext);
 
 void registerBreakPointHandler() {
-	// log_print("Registering breakpoint handler...\n");
+	// DEBUG_FUNCTION_LINE("Registering breakpoint handler...");
 	// TODO Not working, never called?
-	// OSSetExceptionCallback((u8) OS_EXCEPTION_DSI, &breakPointHandler);
-	// OSSetExceptionCallback((u8) OS_EXCEPTION_ISI, &breakPointHandler);
-	// OSSetExceptionCallback((u8) OS_EXCEPTION_PROGRAM, &breakPointHandler);
-	OSSetExceptionCallbackEx((u8) OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, (u8) OS_EXCEPTION_PROGRAM, &breakPointHandler);
-	// __OSSetInterruptHandler((u8) OS_EXCEPTION_PROGRAM, &breakPointHandler);
-	// log_print("Breakpoint handler(s) registered!\n");
+	// OSSetExceptionCallback((unsigned char) OS_EXCEPTION_DSI, &breakPointHandler);
+	// OSSetExceptionCallback((unsigned char) OS_EXCEPTION_ISI, &breakPointHandler);
+	// OSSetExceptionCallback((unsigned char) OS_EXCEPTION_PROGRAM, &breakPointHandler);
+	OSSetExceptionCallbackEx(OSExceptionMode::OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OSExceptionType::OS_EXCEPTION_TYPE_PROGRAM, &breakPointHandler);
+	// __OSSetInterruptHandler((unsigned char) OS_EXCEPTION_PROGRAM, &breakPointHandler);
+	// DEBUG_FUNCTION_LINE("Breakpoint handler(s) registered!");
 }
 
 /*void forceDebuggerInitialized() {
@@ -167,11 +165,11 @@ void forceDebuggerPresent() {
 }*/
 
 static inline void setupBreakpointSupport() {
-	/*// log_print("Clear and enable...\n");
+	/*// DEBUG_FUNCTION_LINE("Clear and enable...");
 	__OSClearAndEnableInterrupt();
-	// log_print("Restore...\n");
+	// DEBUG_FUNCTION_LINE("Restore...");
 	OSRestoreInterrupts();
-	// log_print("Enable...\n");
+	// DEBUG_FUNCTION_LINE("Enable...");
 	OSEnableInterrupts();
 	forceDebuggerPresent();
 	forceDebuggerInitialized();*/
@@ -181,11 +179,11 @@ static inline void setupBreakpointSupport() {
 
 void setDataBreakpoint(int address, bool read, bool write) {
 	setupBreakpointSupport();
-	// log_print("Setting DABR...\n");
-	OSSetDABR(1, address, read, write);
-	// log_print("DABR set\n");
+	// DEBUG_FUNCTION_LINE("Setting DABR...");
+	// OSSetDABR(1, address, read, write);
+	// DEBUG_FUNCTION_LINE("DABR set");
 	// int enabled = OSIsInterruptEnabled();
-	// log_printf("Interrupts enabled: %i\n", enabled);
+	// DEBUG_FUNCTION_LINE("Interrupts enabled: %i", enabled);
 }
 
 void setInstructionBreakpoint(unsigned int address) {
@@ -193,36 +191,36 @@ void setInstructionBreakpoint(unsigned int address) {
 
 	// int returnedAddress;
 
-	// log_print("Setting IABR #1...\n");
+	// DEBUG_FUNCTION_LINE("Setting IABR #1...");
 	// OSSetIABR(1, address);
 	setIABR(address);
-	// log_print("IABR set #1...\n");
+	// DEBUG_FUNCTION_LINE("IABR set #1...");
 	/*
 	// TODO Causes crash
 	returnedAddress = getIABRAddress();
-	// log_printf("IABR spr value: %08x\n", returnedAddress);
+	// DEBUG_FUNCTION_LINE("IABR spr value: %08x", returnedAddress);
 
-	// log_print("Setting IABR #2...\n");
+	// DEBUG_FUNCTION_LINE("Setting IABR #2...");
 	setIABR(address);
-	// log_print("IABR set #2...\n");
+	// DEBUG_FUNCTION_LINE("IABR set #2...");
 	returnedAddress = mfspr(IABR);
-	// log_printf("IABR spr value: %08x\n", returnedAddress);*/
+	// DEBUG_FUNCTION_LINE("IABR spr value: %08x", returnedAddress);*/
 }
 
-unsigned char breakPointHandler(void *interruptedContext) {
+int breakPointHandler(OSContext *interruptedContext) {
 	// Check for data breakpoints
 	int dataAddress = getDABRAddress(interruptedContext);
-	if (OSIsAddressValid((const void *) dataAddress)) {
-		// log_printf("Data breakpoint address: %x08\n", dataAddress);
+	if (OSIsAddressValid(dataAddress)) {
+		// DEBUG_FUNCTION_LINE("Data breakpoint address: %x08", dataAddress);
 	} else {
-		// log_printf("Data breakpoint invalid address: %x08\n", dataAddress);
+		// DEBUG_FUNCTION_LINE("Data breakpoint invalid address: %x08", dataAddress);
 
 		// Check for instruction breakpoints
 		int instructionAddress = getIABRMatch(interruptedContext);
-		if (OSIsAddressValid((const void *) instructionAddress)) {
-			// log_printf("Instruction breakpoint address: %x08\n", dataAddress);
+		if (OSIsAddressValid(instructionAddress)) {
+			// DEBUG_FUNCTION_LINE("Instruction breakpoint address: %x08", dataAddress);
 		} else {
-			// log_print("Instruction breakpoint failed!\n");
+			// DEBUG_FUNCTION_LINE("Instruction breakpoint failed!");
 		}
 	}
 

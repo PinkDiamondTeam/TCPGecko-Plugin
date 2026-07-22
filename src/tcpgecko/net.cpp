@@ -1,14 +1,17 @@
 #include <string.h>
 #include <malloc.h>
-#include "../dynamic_libs/os_functions.h"
-#include "../dynamic_libs/socket_functions.h"
+#include <unistd.h>
+#include <vector>
+#include <coreinit/title.h>
+#include <coreinit/thread.h>
+#include <nsysnet/_socket.h>
 #include "net.h"
 
 static volatile int iLock = 0;
 
 #define CHECK_ERROR(cond) if (cond) { goto error; }
 
-void cafiine_connect(int *psock, u32 server_ip) {
+void cafiine_connect(int *psock, unsigned int server_ip) {
 	struct sockaddr_in addr;
 	int sock, ret;
 
@@ -21,7 +24,7 @@ void cafiine_connect(int *psock, u32 server_ip) {
 	addr.sin_port = 7332;
 	addr.sin_addr.s_addr = server_ip;
 
-	ret = connect(sock, (void *) &addr, sizeof(addr));
+	ret = connect(sock, (const sockaddr*) &addr, sizeof(addr));
 	CHECK_ERROR(ret < 0);
 	ret = cafiine_handshake(sock);
 	CHECK_ERROR(ret < 0);
@@ -31,14 +34,14 @@ void cafiine_connect(int *psock, u32 server_ip) {
 	return;
 	error:
 	if (sock != -1)
-		socketclose(sock);
+		close(sock);
 	*psock = -1;
 	return;
 }
 
 void cafiine_disconnect(int sock) {
 	CHECK_ERROR(sock == -1);
-	socketclose(sock);
+	close(sock);
 	error:
 	return;
 }
@@ -46,10 +49,10 @@ void cafiine_disconnect(int sock) {
 int cafiine_handshake(int sock) {
 	int ret;
 
-	unsigned char buffer[16];
+	unsigned char buffer[16] = {};
 
-	u64 title_id = OSGetTitleID();
-	memcpy(buffer, &title_id, 16);
+	unsigned long long int title_id = OSGetTitleID();
+	memcpy(buffer, &title_id, sizeof(title_id));
 
 	ret = sendwait(sock, buffer, sizeof(buffer));
 	CHECK_ERROR(ret < 0);
@@ -62,7 +65,7 @@ int cafiine_handshake(int sock) {
 
 int getMode(int sock, int *result) {
 	while (iLock)
-		usleep(5000);
+		OSSleepTicks(OSMicrosecondsToTicks(5000));
 	iLock = 1;
 	int ret = 0;
 	CHECK_ERROR(sock == -1);
@@ -85,7 +88,7 @@ int getMode(int sock, int *result) {
 
 int cafiine_fsetpos(int sock, int *result, int fd, int set) {
 	while (iLock)
-		usleep(5000);
+		OSSleepTicks(OSMicrosecondsToTicks(5000));
 	iLock = 1;
 
 	CHECK_ERROR(sock == -1);
@@ -112,7 +115,7 @@ int cafiine_fsetpos(int sock, int *result, int fd, int set) {
 
 int cafiine_send_handle(int sock, const char *path, int handle) {
 	while (iLock)
-		usleep(5000);
+		OSSleepTicks(OSMicrosecondsToTicks(5000));
 	iLock = 1;
 
 	CHECK_ERROR(sock == -1);
@@ -158,7 +161,7 @@ int cafiine_send_handle(int sock, const char *path, int handle) {
 
 /*int cafiine_fopen(int sock, int *result, const char *path, const char *mode, int *handle) {
 	while (iLock)
-		usleep(5000);
+		OSSleepTicks(OSMicrosecondsToTicks(5000));
 	iLock = 1;
 
 	int final_result = -1;
@@ -205,7 +208,7 @@ int cafiine_send_handle(int sock, const char *path, int handle) {
 
 void cafiine_send_file(int sock, char *file, int size, int fd) {
 	while (iLock)
-		usleep(5000);
+		OSSleepTicks(OSMicrosecondsToTicks(5000));
 	iLock = 1;
 
 	CHECK_ERROR(sock == -1);
@@ -237,7 +240,7 @@ void cafiine_send_file(int sock, char *file, int size, int fd) {
 
 int cafiine_fread(int sock, int *result, void *ptr, int size, int fd) {
 	while (iLock)
-		usleep(5000);
+		OSSleepTicks(OSMicrosecondsToTicks(5000));
 	iLock = 1;
 
 	CHECK_ERROR(sock == -1);
@@ -268,7 +271,7 @@ int cafiine_fread(int sock, int *result, void *ptr, int size, int fd) {
 
 int cafiine_fclose(int sock, int *result, int fd, int dumpclose) {
 	while (iLock)
-		usleep(5000);
+		OSSleepTicks(OSMicrosecondsToTicks(5000));
 	iLock = 1;
 
 	CHECK_ERROR(sock == -1);
@@ -294,7 +297,7 @@ int cafiine_fclose(int sock, int *result, int fd, int dumpclose) {
 
 int saviine_start_injection(int sock, long persistentID, int *mask) {
 	while (iLock)
-		usleep(5000);
+		OSSleepTicks(OSMicrosecondsToTicks(5000));
 	iLock = 1;
 
 	int result = 0;
@@ -328,7 +331,7 @@ int saviine_start_injection(int sock, long persistentID, int *mask) {
 
 int saviine_end_injection(int sock) {
 	while (iLock)
-		usleep(5000);
+		OSSleepTicks(OSMicrosecondsToTicks(5000));
 	iLock = 1;
 
 	int result = 0;
@@ -350,7 +353,7 @@ int saviine_end_injection(int sock) {
 
 int saviine_start_dump(int sock, long persistentID, int *mask) {
 	while (iLock)
-		usleep(5000);
+		OSSleepTicks(OSMicrosecondsToTicks(5000));
 	iLock = 1;
 
 	int result = 0;
@@ -384,7 +387,7 @@ int saviine_start_dump(int sock, long persistentID, int *mask) {
 
 int saviine_end_dump(int sock) {
 	while (iLock)
-		usleep(5000);
+		OSSleepTicks(OSMicrosecondsToTicks(5000));
 	iLock = 1;
 
 	int result = 0;
@@ -406,7 +409,7 @@ int saviine_end_dump(int sock) {
 
 int saviine_readdir(int sock, char *path, char *resultname, int *resulttype, int *filesize) {
 	while (iLock)
-		usleep(5000);
+		OSSleepTicks(OSMicrosecondsToTicks(5000));
 	iLock = 1;
 
 	int result = 0;
@@ -458,7 +461,7 @@ int saviine_readdir(int sock, char *path, char *resultname, int *resulttype, int
 
 void cafiine_send_ping(int sock, int val1, int val2) {
 	while (iLock)
-		usleep(5000);
+		OSSleepTicks(OSMicrosecondsToTicks(5000));
 	iLock = 1;
 
 	int ret;
@@ -476,29 +479,29 @@ void cafiine_send_ping(int sock, int val1, int val2) {
 }
 
 int recvwait(int sock, void *buffer, int len) {
-	int ret;
+	auto *cursor = static_cast<unsigned char *>(buffer);
 	while (len > 0) {
-		ret = recv(sock, buffer, len, 0);
-		CHECK_ERROR(ret < 0);
-		len -= ret;
-		buffer = &buffer + ret;
+		const int received = recv(sock, cursor, len, 0);
+		if (received <= 0) {
+			return received < 0 ? received : -1;
+		}
+		len -= received;
+		cursor += received;
 	}
 	return 0;
-	error:
-	return ret;
 }
 
 int recvwaitlen(int sock, void *buffer, int len) {
-	int ret;
+	auto *cursor = static_cast<unsigned char *>(buffer);
 	while (len > 0) {
-		ret = recv(sock, buffer, len, 0);
-		CHECK_ERROR(ret < 0);
-		len -= ret;
-		buffer = &buffer + ret;
+		const int received = recv(sock, cursor, len, 0);
+		if (received <= 0) {
+			return len;
+		}
+		len -= received;
+		cursor += received;
 	}
 	return 0;
-	error:
-	return len;
 }
 
 
@@ -512,16 +515,16 @@ int recvbyte(int sock) {
 }
 
 int sendwait(int sock, const void *buffer, int len) {
-	int ret;
+	const auto *cursor = static_cast<const unsigned char *>(buffer);
 	while (len > 0) {
-		ret = send(sock, buffer, len, 0);
-		CHECK_ERROR(ret < 0);
-		len -= ret;
-		buffer = &buffer + ret;
+		const int sent = send(sock, cursor, len, 0);
+		if (sent <= 0) {
+			return sent < 0 ? sent : -1;
+		}
+		len -= sent;
+		cursor += sent;
 	}
 	return 0;
-	error:
-	return ret;
 }
 
 void log_string(int sock, const char *str, char flag_byte) {
@@ -529,26 +532,15 @@ void log_string(int sock, const char *str, char flag_byte) {
 		return;
 	}
 	while (iLock)
-		usleep(5000);
+		OSSleepTicks(OSMicrosecondsToTicks(5000));
 	iLock = 1;
 
-	int i;
-	int len_str = 0;
-	len_str++;
-	// while (str[len_str++]);
-
-	//
-	{
-		char buffer[1 + 4 + len_str];
-		buffer[0] = flag_byte;
-		*(int *) (buffer + 1) = len_str;
-		for (i = 0; i < len_str; i++)
-			buffer[5 + i] = str[i];
-
-		buffer[5 + i] = 0;
-
-		sendwait(sock, buffer, 1 + 4 + len_str);
-	}
+	const int stringLength = static_cast<int>(strlen(str)) + 1;
+	std::vector<unsigned char> buffer(1 + sizeof(int) + stringLength);
+	buffer[0] = static_cast<unsigned char>(flag_byte);
+	memcpy(buffer.data() + 1, &stringLength, sizeof(stringLength));
+	memcpy(buffer.data() + 1 + sizeof(stringLength), str, stringLength);
+	sendwait(sock, buffer.data(), static_cast<int>(buffer.size()));
 
 	iLock = 0;
 }

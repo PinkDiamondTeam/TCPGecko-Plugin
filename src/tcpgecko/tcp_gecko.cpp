@@ -1,39 +1,88 @@
 #include "tcp_gecko.h"
+#include <atomic>
+#include <mutex>
+#include <coreinit/dynload.h>
+#include <coreinit/filesystem.h>
+#include <coreinit/memory.h>
+#include <coreinit/title.h>
+#include <gx2/event.h>
+#include <netinet/in.h>
+#include <nsysnet/_socket.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <notifications/notifications.h>
 // #include <iosuhax.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
 // #include <inttypes.h>
-#include "../common/common.h"
+#include <tcpgecko/libs/common/common.h>
+#include <utils/force_inline.hpp>
 #include <zlib.h> // Actually must be included before os_functions
-#include "../dynamic_libs/os_functions.h"
+#include <unistd.h>
 #include <string.h>
 #include <malloc.h>
-#include "main.h"
-#include "../dynamic_libs/socket_functions.h"
-#include "../dynamic_libs/gx2_functions.h"
-#include "../dynamic_libs/fs_functions.h"
-#include "../utils/logger.h"
+#include "install.h"
+#include "utils/logger.h"
 #include "hardware_breakpoints.h"
 #include "linked_list.h"
 #include "address.h"
 #include "stack.h"
 #include "pause.h"
 #include "sd_ip_reader.h"
-#include "../patcher/function_patcher_gx2.h"
+#include "libs/patcher/function_patcher_gx2.h"
 #include "raw_assembly_cheats.h"
 #include "sd_cheats.h"
 #include "threads.h"
 #include "software_breakpoints.h"
+#include "TCPGeckoControl.hpp"
 
-void *client;
-void *commandBlock;
-bool kernelCopyServiceStarted;
+namespace {
+
+std::atomic_bool isStopTCPGeckoThread{false};
+std::atomic_bool isConnecting{false};
+std::atomic_int serverSocket{-1};
+std::atomic_int activeClientSocket{-1};
+char connectionIp[16] = {};
+
+void closeSocket(std::atomic_int &socketSlot) {
+	const int socket = socketSlot.exchange(-1);
+	if (socket >= 0) {
+		shutdown(socket, SHUT_RDWR);
+		close(socket);
+	}
+}
+
+void closeTCPGeckoSockets() {
+	closeSocket(activeClientSocket);
+	closeSocket(serverSocket);
+}
+
+void interruptTCPGeckoSockets() {
+	const int client = activeClientSocket.load();
+	if (client >= 0) {
+		shutdown(client, SHUT_RDWR);
+	}
+
+	const int server = serverSocket.load();
+	if (server >= 0) {
+		shutdown(server, SHUT_RDWR);
+	}
+}
+
+} // namespace
+
+void *client = nullptr;
+void *commandBlock = nullptr;
+bool kernelCopyServiceStarted = false;
+
+bool isApplySDCheatsAndCheatCodesCombination = false;
+int TCPGeckoThreadPriority = 16;
 
 struct pygecko_bss_t {
 	int error, line;
-	void *thread;
-	unsigned char stack[0x6F00];
+	CThread *thread;
 };
 
 /* TCP Gecko Commands */
@@ -83,15 +132,16 @@ struct pygecko_bss_t {
 #define COMMAND_CLEAR_ASSEMBLY 0xE2
 
 #define CHECK_ERROR(cond) if (cond) { bss->line = __LINE__; goto error; }
-#define errno2 (*__gh_errno_ptr())
 #define MSG_DONT_WAIT 32
 #define E_WOULD_BLOCK 6
 // #define WRITE_SCREEN_MESSAGE_BUFFER_SIZE 100
-#define SERVER_VERSION "06/03/2017"
+#define SERVER_VERSION "7/23/2026 TCPGeckoPlugin 1.2.0 ver"
 #define ONLY_ZEROS_READ 0xB0
 #define NON_ZEROS_READ 0xBD
 
 #define VERSION_HASH 0x7FB223
+
+#define CODE_LIST_START_ADDRESS 0x01133000
 
 /*ZEXTERN int ZEXPORT
 deflateEnd OF((z_streamp
@@ -109,11 +159,15 @@ int flush
 
 // ########## Being socket_functions.h ############
 
-static int recvwait(struct pygecko_bss_t *bss, int sock, unsigned char *buffer, int len) {
+FORCE_INLINE int recvwait(struct pygecko_bss_t *bss, int sock, unsigned char *buffer, int len) {
 	int ret;
 	while (len > 0) {
 		ret = recv(sock, buffer, len, 0);
 		CHECK_ERROR(ret < 0);
+		if (ret == 0) {
+			ret = -1;
+			goto error;
+		}
 		len -= ret;
 		buffer += ret;
 	}
@@ -124,7 +178,7 @@ static int recvwait(struct pygecko_bss_t *bss, int sock, unsigned char *buffer, 
 	return ret;
 }
 
-static int recvbyte(struct pygecko_bss_t *bss, int sock) {
+FORCE_INLINE int recvbyte(struct pygecko_bss_t *bss, int sock) {
 	unsigned char buffer[1];
 	int ret;
 
@@ -133,7 +187,7 @@ static int recvbyte(struct pygecko_bss_t *bss, int sock) {
 	return buffer[0];
 }
 
-static int checkbyte(int sock) {
+FORCE_INLINE int checkbyte(int sock) {
 	unsigned char buffer[1];
 	int ret;
 
@@ -143,11 +197,15 @@ static int checkbyte(int sock) {
 	return buffer[0];
 }
 
-static int sendwait(struct pygecko_bss_t *bss, int sock, unsigned char *buffer, int len) {
+FORCE_INLINE int sendwait(struct pygecko_bss_t *bss, int sock, unsigned char *buffer, int len) {
 	int ret;
 	while (len > 0) {
 		ret = send(sock, buffer, len, 0);
 		CHECK_ERROR(ret < 0);
+		if (ret == 0) {
+			ret = -1;
+			goto error;
+		}
 		len -= ret;
 		buffer += ret;
 	}
@@ -157,27 +215,33 @@ static int sendwait(struct pygecko_bss_t *bss, int sock, unsigned char *buffer, 
 	return ret;
 }
 
-static int sendByte(struct pygecko_bss_t *bss, int sock, unsigned char byte) {
+FORCE_INLINE int sendByte(struct pygecko_bss_t *bss, int sock, unsigned char byte) {
 	unsigned char buffer[1];
 
 	buffer[0] = byte;
 	return sendwait(bss, sock, buffer, 1);
 }
 
-unsigned int receiveString(struct pygecko_bss_t *bss,
+FORCE_INLINE unsigned int receiveString(struct pygecko_bss_t *bss,
 						   int clientfd,
 						   unsigned char *stringBuffer,
 						   unsigned int bufferSize) {
 	// Receive the string length
 	unsigned char lengthBuffer[4] = {0};
 	int ret = recvwait(bss, clientfd, lengthBuffer, sizeof(int));
-	ASSERT_FUNCTION_SUCCEEDED(ret, "recvwait (string length)")
+	if (ret < 0) {
+		bss->error = ret;
+		return 0;
+	}
 	unsigned int stringLength = ((unsigned int *) lengthBuffer)[0];
 
 	if (stringLength <= bufferSize) {
 		// Receive the actual string
 		ret = recvwait(bss, clientfd, stringBuffer, stringLength);
-		ASSERT_FUNCTION_SUCCEEDED(ret, "recvwait (string)")
+		if (ret < 0) {
+			bss->error = ret;
+			return 0;
+		}
 	} else {
 		OSFatal("String buffer size exceeded");
 	}
@@ -207,31 +271,29 @@ unsigned int receiveString(struct pygecko_bss_t *bss,
 		int ret = FSBindMount(pClient, pCmd, metaDir, "/vol/meta", -1);
 		FSBindUnmount(pClient, pCmd, metaDir, -1);
 	*/
-void considerInitializingFileSystem() {
+FORCE_INLINE void considerInitializingFileSystem() {
 	if (!client) {
 		// Initialize the file system
-		int status = FSInit();
-		ASSERT_FUNCTION_SUCCEEDED(status, "FSInit")
+		FSInit();
 
 		// Allocate the client
 		client = malloc(FS_CLIENT_SIZE);
-		ASSERT_ALLOCATED(client, "Client")
+		ASSERT_ALLOCATED((FSClient*)client, "Client")
 
 		// Register the client
-		status = FSAddClientEx(client, 0, -1);
-		ASSERT_FUNCTION_SUCCEEDED(status, "FSAddClientEx")
+		FSAddClient((FSClient*)client, FS_ERROR_FLAG_NONE);
 
 		// Allocate the command block
 		commandBlock = malloc(FS_CMD_BLOCK_SIZE);
 		ASSERT_ALLOCATED(commandBlock, "Command block")
 
-		FSInitCmdBlock(commandBlock);
+		FSInitCmdBlock((FSCmdBlock*)commandBlock);
 	}
 }
 
 #define ERROR_BUFFER_SIZE 150
 
-void reportIllegalCommandByte(int commandByte) {
+FORCE_INLINE void reportIllegalCommandByte(int commandByte) {
 	char errorBuffer[ERROR_BUFFER_SIZE];
 	__os_snprintf(errorBuffer, ERROR_BUFFER_SIZE,
 				  "Illegal command byte received: 0x%02x\nServer Version: %s\nIf you see this,\nplease report this bug.",
@@ -239,25 +301,39 @@ void reportIllegalCommandByte(int commandByte) {
 	OSFatal(errorBuffer);
 }
 
-static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
+FORCE_INLINE int processCommands(CThread *cThread, struct pygecko_bss_t *bss, int clientfd) {
 	int ret;
 
 	// Hold the command and the data
-	unsigned char buffer[1 + DATA_BUFFER_SIZE];
+	static unsigned char buffer[1 + DATA_BUFFER_SIZE];
 
 	// Run the RPC server
-	while (true) {
+	while (!isStopTCPGeckoThread.load()) {
 		ret = checkbyte(clientfd);
 
+		cThread->setThreadPriority(TCPGeckoThreadPriority);
+
 		if (ret < 0) {
-			CHECK_ERROR(errno2 != E_WOULD_BLOCK);
-			GX2WaitForVsync();
+			if (isStopTCPGeckoThread.load()) {
+				return 0;
+			}
+
+			OSDynLoad_Module coreinit_handle;
+			OSDynLoad_Acquire("coreinit.rpl", (void**)&coreinit_handle);
+
+			// Acquire the functions via their mangled file names
+			int *(*__gh_errno_ptr)(void);
+			OSDynLoad_FindExport(coreinit_handle, OS_DYNLOAD_EXPORT_FUNC, "__gh_errno_ptr", (void**)(&__gh_errno_ptr));
+			ASSERT_ALLOCATED(__gh_errno_ptr, "__gh_errno_ptr")
+			CHECK_ERROR(*__gh_errno_ptr() != E_WOULD_BLOCK);
+			usleep(1000);
 
 			continue;
 		}
 
 		switch (ret) {
 			case COMMAND_WRITE_8: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_WRITE_8");
 				ret = recvwait(bss, clientfd, buffer, sizeof(int) * 2);
 				CHECK_ERROR(ret < 0);
 
@@ -267,6 +343,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				break;
 			}
 			case COMMAND_WRITE_16: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_WRITE_16");
 				short *destinationAddress;
 				ret = recvwait(bss, clientfd, buffer, sizeof(int) * 2);
 				CHECK_ERROR(ret < 0)
@@ -277,6 +354,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				break;
 			}
 			case COMMAND_WRITE_32: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_WRITE_32");
 				int destinationAddress, value;
 				ret = recvwait(bss, clientfd, buffer, sizeof(int) * 2);
 				CHECK_ERROR(ret < 0)
@@ -288,6 +366,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				break;
 			}
 			case COMMAND_READ_MEMORY: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_READ_MEMORY");
 				const unsigned char *startingAddress, *endingAddress;
 				ret = recvwait(bss, clientfd, buffer, sizeof(int) * 2);
 				CHECK_ERROR(ret < 0)
@@ -295,15 +374,18 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				endingAddress = ((const unsigned char **) buffer)[1];
 
 				while (startingAddress != endingAddress) {
-					int length = (int) (endingAddress - startingAddress);
-
-					// Do not smash the buffer
-					if (length > DATA_BUFFER_SIZE) {
-						length = DATA_BUFFER_SIZE;
+					const uintptr_t start = (uintptr_t) startingAddress;
+					const uintptr_t end = (uintptr_t) endingAddress;
+					if (end <= start) {
+						DEBUG_FUNCTION_LINE("Invalid memory range: %08x-%08x", start, end);
+						break;
 					}
 
+					const size_t remaining = end - start;
+					const size_t length = remaining > DATA_BUFFER_SIZE ? DATA_BUFFER_SIZE : remaining;
+
 					// Figure out if all bytes are zero to possibly avoid sending them
-					int rangeIterationIndex = 0;
+					size_t rangeIterationIndex = 0;
 					for (; rangeIterationIndex < length; rangeIterationIndex++) {
 						int character = startingAddress[rangeIterationIndex];
 
@@ -320,7 +402,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 						// TODO Compression of ptr, sending of status, compressed size and data, length: 1 + 4 + len(data)
 						buffer[0] = NON_ZEROS_READ;
 						memcpy(buffer + 1, startingAddress, length);
-						ret = sendwait(bss, clientfd, buffer, length + 1);
+						ret = sendwait(bss, clientfd, buffer, (int) length + 1);
 						CHECK_ERROR(ret < 0)
 					}
 
@@ -331,10 +413,10 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 
 					startingAddress += length;
 				}
-
 				break;
 			}
 			case COMMAND_READ_MEMORY_KERNEL: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_READ_MEMORY_KERNEL");
 				const unsigned char *startingAddress, *endingAddress, *useKernRead;
 				ret = recvwait(bss, clientfd, buffer, 3 * sizeof(int));
 				ASSERT_FUNCTION_SUCCEEDED(ret, "recvwait (receiving data)")
@@ -345,15 +427,18 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				useKernRead = ((const unsigned char **) buffer)[bufferIndex];
 
 				while (startingAddress != endingAddress) {
-					int length = (int) (endingAddress - startingAddress);
-
-					// Do not smash the buffer
-					if (length > DATA_BUFFER_SIZE) {
-						length = DATA_BUFFER_SIZE;
+					const uintptr_t start = (uintptr_t) startingAddress;
+					const uintptr_t end = (uintptr_t) endingAddress;
+					if (end <= start) {
+						DEBUG_FUNCTION_LINE("Invalid kernel memory range: %08x-%08x", start, end);
+						break;
 					}
 
+					const size_t remaining = end - start;
+					const size_t length = remaining > DATA_BUFFER_SIZE ? DATA_BUFFER_SIZE : remaining;
+
 					// Figure out if all bytes are zero to possibly avoid sending them
-					int rangeIterationIndex = 0;
+					size_t rangeIterationIndex = 0;
 					for (; rangeIterationIndex < length; rangeIterationIndex++) {
 						int character = useKernRead ? readKernelMemory(startingAddress + rangeIterationIndex)
 													: startingAddress[rangeIterationIndex];
@@ -370,14 +455,14 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 						buffer[0] = NON_ZEROS_READ;
 
 						if (useKernRead) {
-							for (int offset = 0; offset < length; offset += 4) {
+							for (size_t offset = 0; offset < length; offset += 4) {
 								*((int *) (buffer + 1) + offset / 4) = readKernelMemory(startingAddress + offset);
 							}
 						} else {
 							memcpy(buffer + 1, startingAddress, length);
 						}
 
-						ret = sendwait(bss, clientfd, buffer, length + 1);
+						ret = sendwait(bss, clientfd, buffer, (int) length + 1);
 						CHECK_ERROR(ret < 0)
 					}
 
@@ -400,7 +485,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				useKernRead = ((const unsigned char **) buffer)[bufferIndex];
 
 				while (startingAddress != endingAddress) {
-					log_printf("Reading memory from %08x to %08x with kernel %i\n", startingAddress, endingAddress,
+					DEBUG_FUNCTION_LINE("Reading memory from %08x to %08x with kernel %i", startingAddress, endingAddress,
 							   useKernRead);
 
 					unsigned int length = (unsigned int) (endingAddress - startingAddress);
@@ -411,7 +496,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 					}
 
 					// Figure out if all bytes are zero to possibly avoid sending them
-					log_print("Checking for all zero bytes...\n");
+					DEBUG_FUNCTION_LINE("Checking for all zero bytes...");
 					unsigned int rangeIterationIndex = 0;
 					for (; rangeIterationIndex < length; rangeIterationIndex++) {
 						int character = useKernRead ? readKernelMemory(startingAddress + rangeIterationIndex)
@@ -421,16 +506,16 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 						}
 					}
 
-					log_print("Preparing to send...\n");
+					DEBUG_FUNCTION_LINE("Preparing to send...");
 					if (rangeIterationIndex == length) {
 						// No need to send all zero bytes for performance
-						log_print("All zero...\n");
+						DEBUG_FUNCTION_LINE("All zero...");
 						ret = sendByte(bss, clientfd, ONLY_ZEROS_READ);
 						ASSERT_FUNCTION_SUCCEEDED(ret, "sendwait (only zero bytes read byte)")
-						log_print("Sent!\n");
+						DEBUG_FUNCTION_LINE("Sent!");
 					} else {
 						// Send the real bytes now
-						log_print("Real bytes...\n");
+						DEBUG_FUNCTION_LINE("Real bytes...");
 						buffer[0] = NON_ZEROS_READ;
 
 						if (useKernRead) {
@@ -438,30 +523,31 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 							for (unsigned int offset = 0; offset < length; offset += sizeof(int)) {
 								*((int *) (buffer + 1) + offset / sizeof(int)) = readKernelMemory(
 										startingAddress + offset);
-								log_printf("Offset: %x\n", offset);
+								DEBUG_FUNCTION_LINE("Offset: %x", offset);
 							}
 
-							log_print("Done kernel reading!\n");
+							DEBUG_FUNCTION_LINE("Done kernel reading!");
 						} else {
-							log_print("Memory copying...\n");
+							DEBUG_FUNCTION_LINE("Memory copying...");
 							memcpy(buffer + 1, startingAddress, length);
-							log_print("Done copying!\n");
+							DEBUG_FUNCTION_LINE("Done copying!");
 						}
 
-						log_print("Sending everything...\n");
+						DEBUG_FUNCTION_LINE("Sending everything...");
 						ret = sendwait(bss, clientfd, buffer, length + 1);
 						ASSERT_FUNCTION_SUCCEEDED(ret, "sendwait (read bytes buffer)")
-						log_print("Sent!\n");
+						DEBUG_FUNCTION_LINE("Sent!");
 					}
 
 					startingAddress += length;
 				}
 
-				log_print("Done reading...\n");
+				DEBUG_FUNCTION_LINE("Done reading...");
 
 				break;*/
 			}
 			case COMMAND_VALIDATE_ADDRESS_RANGE: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_VALIDATE_ADDRESS_RANGE");
 				ret = recvwait(bss, clientfd, buffer, sizeof(int) * 2);
 				CHECK_ERROR(ret < 0)
 
@@ -484,7 +570,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 
 					// Disassemble
 					DisassemblePPCRange(startingAddress, endingAddress, formatDisassembled, OSGetSymbolName,
-										(u32) disassemblerOptions);
+										(unsigned int) disassemblerOptions);
 
 					// Send the disassembler buffer size
 					int length = DISASSEMBLER_BUFFER_SIZE;
@@ -501,6 +587,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 					break;
 				}*/
 			case COMMAND_MEMORY_DISASSEMBLE: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_MEMORY_DISASSEMBLE");
 				// Receive the starting address, ending address and disassembler options
 				ret = recvwait(bss, clientfd, buffer, sizeof(int) * 3);
 				CHECK_ERROR(ret < 0)
@@ -509,7 +596,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				int disassemblerOptions = ((int *) buffer)[2];
 
 				int currentAddress = startingAddress;
-				int bufferSize = PPC_DISASM_MAX_BUFFER;
+				int bufferSize = 64;
 				int integerSize = 4;
 
 				// Disassemble everything
@@ -521,9 +608,9 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 						int value = *(int *) currentAddress;
 						((int *) buffer)[currentIntegerIndex++] = value;
 						char *opCodeBuffer = (char *) malloc(bufferSize);
-						bool status = DisassemblePPCOpcode((u32 *) currentAddress, opCodeBuffer, (u32) bufferSize,
+						bool status = DisassemblePPCOpcode((unsigned int *) currentAddress, opCodeBuffer, (unsigned int) bufferSize,
 														   OSGetSymbolName,
-														   (u32) disassemblerOptions);
+														   (DisassemblePPCFlags) disassemblerOptions);
 
 						((int *) buffer)[currentIntegerIndex++] = status;
 
@@ -553,7 +640,6 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				int bytesToSend = 0;
 				ret = sendwait(bss, clientfd, (unsigned char *) &bytesToSend, sizeof(int));
 				ASSERT_FUNCTION_SUCCEEDED(ret, "sendwait (No more bytes)")
-
 				break;
 			}
 				/*case COMMAND_READ_MEMORY_COMPRESSED: {
@@ -605,9 +691,9 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				ASSERT_ALLOCATED(compressedBuffer, "Compressed buffer")
 
 				unsigned int zlib_handle;
-				OSDynLoad_Acquire("zlib125.rpl", (u32 *) &zlib_handle);
+				OSDynLoad_Acquire("zlib125.rpl", (unsigned int *) &zlib_handle);
 				int (*compress2)(char *, int *, const char *, int, int);
-				OSDynLoad_FindExport((u32) zlib_handle, 0, "compress2", &compress2);
+				OSDynLoad_FindExport((unsigned int) zlib_handle, 0, "compress2", &compress2);
 
 				int destinationBufferSize;
 				int status = compress2((char *) compressedBuffer, &destinationBufferSize,
@@ -631,16 +717,18 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				break;*/
 				// }
 			case COMMAND_KERNEL_WRITE: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_KERNEL_WRITE");
 				ret = recvwait(bss, clientfd, buffer, sizeof(int) * 2);
 				CHECK_ERROR(ret < 0)
 
 				void *address = ((void **) buffer)[0];
 				void *value = ((void **) buffer)[1];
 
-				writeKernelMemory(address, (uint32_t) value);
+				writeKernelMemory(address, (unsigned int) value);
 				break;
 			}
 			case COMMAND_KERNEL_READ: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_KERNEL_READ");
 				ret = recvwait(bss, clientfd, buffer, sizeof(int));
 				CHECK_ERROR(ret < 0)
 
@@ -652,6 +740,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				break;
 			}
 			case COMMAND_TAKE_SCREEN_SHOT: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_TAKE_SCREEN_SHOT");
 				// Tell the hook to dump the screen shot now
 				shouldTakeScreenShot = true;
 
@@ -688,7 +777,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				// TODO Initialize colorBuffer!
 				GX2Surface surface = colorBuffer.surface;
 				void *image_data = surface.image_data;
-				u32 image_size = surface.image_size;
+				unsigned int image_size = surface.image_size;
 
 				// Send the image size so that the client knows how much to read
 				ret = sendwait(bss, clientfd, (unsigned char *) &image_size, sizeof(int));
@@ -714,11 +803,31 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				break;
 			}
 			case COMMAND_UPLOAD_MEMORY: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_UPLOAD_MEMORY");
 				// Receive the starting and ending addresses
 				ret = recvwait(bss, clientfd, buffer, sizeof(int) * 2);
 				CHECK_ERROR(ret < 0)
 				unsigned char *currentAddress = ((unsigned char **) buffer)[0];
 				unsigned char *endAddress = ((unsigned char **) buffer)[1];
+
+				DEBUG_FUNCTION_LINE("COMMAND_UPLOAD_MEMORY: currentAddress %p, endAddress %p",
+									currentAddress,
+									endAddress);
+
+				bool conflictsWithSDCheats = (int)currentAddress >= CODE_LIST_START_ADDRESS && (int)currentAddress <= 0x0113D600 && areSDCheatsEnabled && !isApplySDCheatsAndCheatCodesCombination;
+
+				if(conflictsWithSDCheats && (int)endAddress != 0x0113D600)
+				{
+					NotificationModule_AddErrorNotification("The code you sent was not applied because it conflicted with the SD cheats.");
+				}
+				else if((int)currentAddress == CODE_LIST_START_ADDRESS && (int)endAddress != 0x0113D600)
+				{
+					if(areSDCheatsEnabled && isApplySDCheatsAndCheatCodesCombination) considerApplyingSDCheats((unsigned int)endAddress);
+
+					static char textBuf[64] = {};
+					sprintf(textBuf, "%d lines of code applied!", ((int)endAddress - (int)currentAddress) / 8);
+					NotificationModule_AddInfoNotification(textBuf);
+				}
 
 				while (currentAddress != endAddress) {
 					int length;
@@ -730,31 +839,32 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 
 					ret = recvwait(bss, clientfd, buffer, length);
 					CHECK_ERROR(ret < 0)
-					kernelCopyData(currentAddress, buffer, (unsigned int) length);
+					if(!conflictsWithSDCheats) kernelCopyData(currentAddress, buffer, (unsigned int) length);
 
 					currentAddress += length;
 				}
-
 				break;
 			}
 			case COMMAND_GET_DATA_BUFFER_SIZE: {
-				log_printf("COMMAND_GET_DATA_BUFFER_SIZE...\n");
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_GET_DATA_BUFFER_SIZE");
+				DEBUG_FUNCTION_LINE("COMMAND_GET_DATA_BUFFER_SIZE...");
 				((int *) buffer)[0] = DATA_BUFFER_SIZE;
-				log_printf("Sending buffer size...\n");
+				DEBUG_FUNCTION_LINE("Sending buffer size...");
 				ret = sendwait(bss, clientfd, buffer, sizeof(int));
-				log_printf("Sent: %i\n", ret);
+				DEBUG_FUNCTION_LINE("Sent: %i", ret);
 				CHECK_ERROR(ret < 0)
 
 				break;
 			}
 			case COMMAND_READ_FILE: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_READ_FILE");
 				char file_path[FS_MAX_FULLPATH_SIZE] = {0};
 				receiveString(bss, clientfd, (unsigned char *) file_path, FS_MAX_FULLPATH_SIZE);
 
 				considerInitializingFileSystem();
 
 				int handle;
-				int status = FSOpenFile(client, commandBlock, file_path, "r", &handle, FS_RET_ALL_ERROR);
+				int status = FSOpenFile((FSClient*)client, (FSCmdBlock*)commandBlock, file_path, "r", (FSFileHandle*)(&handle), (FSErrorFlag)FS_RET_ALL_ERROR);
 
 				if (status == FS_STATUS_OK) {
 					// Send the OK status
@@ -764,7 +874,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 
 					// Retrieve the file statistics
 					FSStat stat;
-					ret = FSGetStatFile(client, commandBlock, handle, &stat, FS_RET_ALL_ERROR);
+					ret = FSGetStatFile((FSClient*)client, (FSCmdBlock*)commandBlock, handle, &stat, (FSErrorFlag)FS_RET_ALL_ERROR);
 					ASSERT_FUNCTION_SUCCEEDED(ret, "FSGetStatFile")
 
 					// Send the total bytes count
@@ -780,8 +890,8 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 
 					int totalBytesRead = 0;
 					while (totalBytesRead < totalBytes) {
-						int bytesRead = FSReadFile(client, commandBlock, fileBuffer, 1, file_buffer_size,
-												   handle, 0, FS_RET_ALL_ERROR);
+						int bytesRead = FSReadFile((FSClient*)client, (FSCmdBlock*)commandBlock, (uint8_t*)fileBuffer, 1, file_buffer_size,
+												   handle, 0, (FSErrorFlag)FS_RET_ALL_ERROR);
 						ASSERT_FUNCTION_SUCCEEDED(bytesRead, "FSReadFile")
 
 						// Send file bytes
@@ -791,7 +901,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 						totalBytesRead += bytesRead;
 					}
 
-					ret = FSCloseFile(client, commandBlock, handle, FS_RET_ALL_ERROR);
+					ret = FSCloseFile((FSClient*)client, (FSCmdBlock*)commandBlock, handle, (FSErrorFlag)FS_RET_ALL_ERROR);
 					ASSERT_FUNCTION_SUCCEEDED(ret, "FSCloseFile")
 
 					OSFreeToSystem(fileBuffer);
@@ -801,19 +911,19 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 					ret = sendwait(bss, clientfd, buffer, 4);
 					ASSERT_FUNCTION_SUCCEEDED(ret, "sendwait (error status)")
 				}
-
 				break;
 			}
 			case COMMAND_READ_DIRECTORY: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_READ_DIRECTORY");
 				char directory_path[FS_MAX_FULLPATH_SIZE] = {0};
 				receiveString(bss, clientfd, (unsigned char *) directory_path, FS_MAX_FULLPATH_SIZE);
 
 				considerInitializingFileSystem();
 
-				s32 handle;
-				FSDirEntry entry;
+				int handle;
+				FSDirectoryEntry entry;
 
-				ret = FSOpenDir(client, commandBlock, directory_path, &handle, FS_RET_ALL_ERROR);
+				ret = FSOpenDir((FSClient*)client, (FSCmdBlock*)commandBlock, directory_path, (FSDirectoryHandle*)(&handle), (FSErrorFlag)FS_RET_ALL_ERROR);
 
 				if (ret == FS_STATUS_OK) {
 					// Send the success status
@@ -821,10 +931,10 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 					ret = sendwait(bss, clientfd, buffer, 4);
 					ASSERT_FUNCTION_SUCCEEDED(ret, "sendwait (success status)")
 
-					int entrySize = sizeof(FSDirEntry);
+					int entrySize = sizeof(FSDirectoryEntry);
 
 					// Read every entry in the given directory
-					while (FSReadDir(client, commandBlock, handle, &entry, -1) == FS_STATUS_OK) {
+					while (FSReadDir((FSClient*)client, (FSCmdBlock*)commandBlock, handle, &entry, (FSErrorFlag)-1) == FS_STATUS_OK) {
 						// Let the client know how much data is going to be sent (even though this is constant)
 						((int *) buffer)[0] = entrySize;
 						ret = sendwait(bss, clientfd, buffer, 4);
@@ -841,7 +951,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 					ASSERT_FUNCTION_SUCCEEDED(ret, "sendwait (no more data)")
 
 					// Done, close the directory also
-					ret = FSCloseDir(client, commandBlock, handle, FS_RET_ALL_ERROR);
+					ret = FSCloseDir((FSClient*)client, (FSCmdBlock*)commandBlock, handle, (FSErrorFlag)FS_RET_ALL_ERROR);
 					ASSERT_FUNCTION_SUCCEEDED(ret, "FSCloseDir")
 				} else {
 					// Send the status
@@ -853,6 +963,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				break;
 			}
 			case COMMAND_REPLACE_FILE: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_REPLACE_FILE");
 				// TODO FSOpenFile ACCESS_ERROR
 
 				// Receive the file path
@@ -863,7 +974,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 
 				// Create an empty file for writing. Its contents will be erased
 				int handle;
-				int status = FSOpenFile(client, commandBlock, file_path, "w", &handle, FS_RET_ALL_ERROR);
+				int status = FSOpenFile((FSClient*)client, (FSCmdBlock*)commandBlock, file_path, "w", (FSDirectoryHandle*)(&handle), (FSErrorFlag)FS_RET_ALL_ERROR);
 
 				if (status == FS_STATUS_OK) {
 					// Send the OK status
@@ -872,7 +983,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 					ASSERT_FUNCTION_SUCCEEDED(ret, "sendwait (OK status)")
 
 					// Set the file handle position to the beginning
-					ret = FSSetPosFile(client, commandBlock, handle, 0, FS_RET_ALL_ERROR);
+					ret = FSSetPosFile((FSClient*)client, (FSCmdBlock*)commandBlock, handle, 0, (FSErrorFlag)FS_RET_ALL_ERROR);
 					ASSERT_FUNCTION_SUCCEEDED(ret, "FSSetPosFile")
 
 					// Allocate the file bytes buffer
@@ -897,8 +1008,8 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 							ASSERT_FUNCTION_SUCCEEDED(ret, "recvwait (File buffer)")
 
 							// Write the data (and advance file handle position implicitly)
-							ret = FSWriteFile(client, commandBlock, fileBuffer, 1,
-											  dataLength, handle, 0, FS_RET_ALL_ERROR);
+							ret = FSWriteFile((FSClient*)client, (FSCmdBlock*)commandBlock, (uint8_t*)fileBuffer, 1,
+											  dataLength, handle, 0, (FSErrorFlag)FS_RET_ALL_ERROR);
 							ASSERT_FUNCTION_SUCCEEDED(ret, "FSWriteFile")
 						} else {
 							// Done with receiving the new file
@@ -907,11 +1018,11 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 					}
 
 					// Flush the file back
-					// ret = FSFlushFile(client, commandBlock, handle, FS_RET_ALL_ERROR);
+					// ret = FSFlushFile((FSClient*)client, (FSCmdBlock*)commandBlock, handle, (FSErrorFlag)FS_RET_ALL_ERROR);
 					// CHECK_FUNCTION_FAILED(ret, "FSFlushFile")
 
 					// Close the file
-					ret = FSCloseFile(client, commandBlock, handle, FS_RET_ALL_ERROR);
+					ret = FSCloseFile((FSClient*)client, (FSCmdBlock*)commandBlock, handle, (FSErrorFlag)FS_RET_ALL_ERROR);
 					ASSERT_FUNCTION_SUCCEEDED(ret, "FSCloseFile")
 
 					// Free the file buffer
@@ -922,23 +1033,23 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 					ret = sendwait(bss, clientfd, buffer, 4);
 					ASSERT_FUNCTION_SUCCEEDED(ret, "sendwait (status)")
 				}
-
 				break;
 			}
 			case COMMAND_IOSU_HAX_READ_FILE: {
-				/*log_print("COMMAND_IOSUHAX_READ_FILE");
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_IOSU_HAX_READ_FILE");
+				/*DEBUG_FUNCTION_LINE("COMMAND_IOSUHAX_READ_FILE");
 
 				// TODO Crashes console on this call
 				int returnValue = IOSUHAX_Open(NULL);
-				log_print("IOSUHAX_Open Done");
-				log_printf("IOSUHAX_Open: %i", returnValue);
+				DEBUG_FUNCTION_LINE("IOSUHAX_Open Done");
+				DEBUG_FUNCTION_LINE("IOSUHAX_Open: %i", returnValue);
 
 				if (returnValue < 0) {
 					goto IOSUHAX_OPEN_FAILED;
 				}
 
 				int fileSystemFileDescriptor = IOSUHAX_FSA_Open();
-				log_printf("IOSUHAX_FSA_Open: %i", fileSystemFileDescriptor);
+				DEBUG_FUNCTION_LINE("IOSUHAX_FSA_Open: %i", fileSystemFileDescriptor);
 
 				if (fileSystemFileDescriptor < 0) {
 					goto IOSUHAX_FSA_OPEN_FAILED;
@@ -947,7 +1058,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				int fileDescriptor;
 				const char *filePath = "/vol/storage_usb/usr/title/0005000e/1010ed00/content/audio/stream/pBGM_GBA_CHEESELAND_F.bfstm";
 				returnValue = IOSUHAX_FSA_OpenFile(fileSystemFileDescriptor, filePath, "rb", &fileDescriptor);
-				log_printf("IOSUHAX_FSA_OpenFile: %i", returnValue);
+				DEBUG_FUNCTION_LINE("IOSUHAX_FSA_OpenFile: %i", returnValue);
 
 				if (returnValue < 0) {
 					goto IOSUHAX_OPEN_FILE_FAILED;
@@ -955,14 +1066,14 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 
 				fileStat_s fileStat;
 				returnValue = IOSUHAX_FSA_StatFile(fileSystemFileDescriptor, fileDescriptor, &fileStat);
-				log_printf("IOSUHAX_FSA_StatFile: %i", returnValue);
+				DEBUG_FUNCTION_LINE("IOSUHAX_FSA_StatFile: %i", returnValue);
 
 				if (returnValue < 0) {
 					goto IOSUHAX_READ_FILE_FAILED_CLOSE;
 				}
 
 				void *fileBuffer = MEMBucket_alloc(fileStat.size, 4);
-				log_printf("File Buffer: %p", fileBuffer);
+				DEBUG_FUNCTION_LINE("File Buffer: %p", fileBuffer);
 
 				if (!fileBuffer) {
 					goto IOSUHAX_READ_FILE_FAILED_CLOSE;
@@ -977,7 +1088,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 														 remainingBytes,
 														 fileDescriptor,
 														 0);
-					log_printf("IOSUHAX_FSA_ReadFile: %i", bytesRead);
+					DEBUG_FUNCTION_LINE("IOSUHAX_FSA_ReadFile: %i", bytesRead);
 
 					if (bytesRead <= 0) {
 						goto IOSUHAX_READ_FILE_FAILED_CLOSE;
@@ -986,34 +1097,36 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 					}
 				}
 
-				log_printf("Bytes read: %i", totalBytesRead);
+				DEBUG_FUNCTION_LINE("Bytes read: %i", totalBytesRead);
 
 				IOSUHAX_READ_FILE_FAILED_CLOSE:
 
 				returnValue = IOSUHAX_FSA_CloseFile(fileSystemFileDescriptor, fileDescriptor);
-				log_printf("IOSUHAX_FSA_CloseFile: %i", returnValue);
+				DEBUG_FUNCTION_LINE("IOSUHAX_FSA_CloseFile: %i", returnValue);
 
 				IOSUHAX_OPEN_FILE_FAILED:
 
 				returnValue = IOSUHAX_FSA_Close(fileSystemFileDescriptor);
-				log_printf("IOSUHAX_FSA_Close: %i", returnValue);
+				DEBUG_FUNCTION_LINE("IOSUHAX_FSA_Close: %i", returnValue);
 
 				IOSUHAX_FSA_OPEN_FAILED:
 
 				returnValue = IOSUHAX_Close();
-				log_printf("IOSUHAX_Close: %i", returnValue);
+				DEBUG_FUNCTION_LINE("IOSUHAX_Close: %i", returnValue);
 
 				IOSUHAX_OPEN_FAILED:*/
 
 				break;
 			}
 			case COMMAND_GET_VERSION_HASH: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_GET_VERSION_HASH");
 				((int *) buffer)[0] = VERSION_HASH;
 				ret = sendwait(bss, clientfd, buffer, 4);
 
 				break;
 			}
 			case COMMAND_GET_CODE_HANDLER_ADDRESS: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_GET_CODE_HANDLER_ADDRESS");
 				((int *) buffer)[0] = CODE_HANDLER_INSTALL_ADDRESS;
 				ret = sendwait(bss, clientfd, buffer, 4);
 				ASSERT_FUNCTION_SUCCEEDED(ret, "sendwait (code handler address)")
@@ -1021,12 +1134,13 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				break;
 			}
 			case COMMAND_READ_THREADS: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_READ_THREADS");
 				struct node *threads = getAllThreads();
 				int threadCount = length(threads);
-				log_printf("Thread Count: %i\n", threadCount);
+				DEBUG_FUNCTION_LINE("Thread Count: %i", threadCount);
 
 				// Send the thread count
-				log_print("Sending thread count...\n");
+				DEBUG_FUNCTION_LINE("Sending thread count...");
 				((int *) buffer)[0] = threadCount;
 				ret = sendwait(bss, clientfd, buffer, sizeof(int));
 				ASSERT_FUNCTION_SUCCEEDED(ret, "sendwait (thread count)");
@@ -1034,11 +1148,10 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				// Send the thread addresses and data
 				struct node *currentThread = threads;
 				while (currentThread != NULL) {
-					int data = (int) currentThread->data;
-					log_printf("Thread data: %08x\n", data);
+					DEBUG_FUNCTION_LINE("Thread data: %08x", (int) currentThread->data);
 					((int *) buffer)[0] = (int) currentThread->data;
 					memcpy(buffer + sizeof(int), currentThread->data, THREAD_SIZE);
-					log_print("Sending node...\n");
+					DEBUG_FUNCTION_LINE("Sending node...");
 					ret = sendwait(bss, clientfd, buffer, sizeof(int) + THREAD_SIZE);
 					ASSERT_FUNCTION_SUCCEEDED(ret, "sendwait (thread address and data)")
 
@@ -1046,26 +1159,26 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				}
 
 				destroy(threads);
-
 				break;
 			}
 			case COMMAND_ACCOUNT_IDENTIFIER: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_ACCOUNT_IDENTIFIER");
 				// Acquire the RPL
-				u32 nn_act_handle;
-				OSDynLoad_Acquire("nn_act.rpl", &nn_act_handle);
+				OSDynLoad_Module nn_act_handle;
+				OSDynLoad_Acquire("nn_act.rpl", (void**)&nn_act_handle);
 
 				// Acquire the functions via their mangled file names
 				int (*nn_act_Initialize)(void);
-				OSDynLoad_FindExport(nn_act_handle, 0, "Initialize__Q2_2nn3actFv", &nn_act_Initialize);
+				OSDynLoad_FindExport(nn_act_handle, OS_DYNLOAD_EXPORT_FUNC, "Initialize__Q2_2nn3actFv", (void**)(&nn_act_Initialize));
 				ASSERT_ALLOCATED(nn_act_Initialize, "nn_act_Initialize")
 				unsigned char (*nn_act_GetSlotNo)(void);
-				OSDynLoad_FindExport(nn_act_handle, 0, "GetSlotNo__Q2_2nn3actFv", &nn_act_GetSlotNo);
+				OSDynLoad_FindExport(nn_act_handle, OS_DYNLOAD_EXPORT_FUNC, "GetSlotNo__Q2_2nn3actFv", (void**)(&nn_act_GetSlotNo));
 				ASSERT_ALLOCATED(nn_act_GetSlotNo, "nn_act_GetSlotNo")
 				unsigned int (*nn_act_GetPersistentIdEx)(unsigned char);
-				OSDynLoad_FindExport(nn_act_handle, 0, "GetPersistentIdEx__Q2_2nn3actFUc", &nn_act_GetPersistentIdEx);
+				OSDynLoad_FindExport(nn_act_handle, OS_DYNLOAD_EXPORT_FUNC, "GetPersistentIdEx__Q2_2nn3actFUc", (void**)(&nn_act_GetPersistentIdEx));
 				ASSERT_ALLOCATED(nn_act_GetPersistentIdEx, "nn_act_GetPersistentIdEx")
 				int (*nn_act_Finalize)(void);
-				OSDynLoad_FindExport(nn_act_handle, 0, "Finalize__Q2_2nn3actFv", &nn_act_Finalize);
+				OSDynLoad_FindExport(nn_act_handle, OS_DYNLOAD_EXPORT_FUNC, "Finalize__Q2_2nn3actFv", (void**)(&nn_act_Finalize));
 				ASSERT_ALLOCATED(nn_act_Finalize, "nn_act_Finalize")
 
 				// Get the identifier
@@ -1093,6 +1206,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 					break;
 				}*/
 			case COMMAND_FOLLOW_POINTER: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_FOLLOW_POINTER");
 				ret = recvwait(bss, clientfd, buffer, sizeof(int) * 2);
 				ASSERT_FUNCTION_SUCCEEDED(ret, "recvwait (Pointer address and offsets count)")
 
@@ -1113,7 +1227,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 
 #define INVALID_ADDRESS -1
 
-				if ((bool) OSIsAddressValid((const void *) destinationAddress)) {
+				if ((bool) OSIsAddressValid(destinationAddress)) {
 					// Apply pointer offsets
 					for (offsetIndex = 0; offsetIndex < offsetsCount; offsetIndex++) {
 						int pointerValue = *(int *) destinationAddress;
@@ -1121,7 +1235,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 						destinationAddress = pointerValue + offset;
 
 						// Validate the pointer address
-						bool isValidDestinationAddress = (bool) OSIsAddressValid((const void *) destinationAddress);
+						bool isValidDestinationAddress = (bool) OSIsAddressValid(destinationAddress);
 
 						// Bail out if invalid
 						if (!isValidDestinationAddress) {
@@ -1143,17 +1257,19 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				break;
 			}
 			case COMMAND_SERVER_STATUS: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_SERVER_STATUS");
 				ret = sendByte(bss, clientfd, 1);
 				CHECK_ERROR(ret < 0)
 				break;
 			}
 			case COMMAND_REMOTE_PROCEDURE_CALL: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_REMOTE_PROCEDURE_CALL");
 				int r3, r4, r5, r6, r7, r8, r9, r10;
 
-				log_print("Receiving RPC information...\n");
+				DEBUG_FUNCTION_LINE("Receiving RPC information...");
 				ret = recvwait(bss, clientfd, buffer, sizeof(int) + 8 * sizeof(int));
 				ASSERT_FUNCTION_SUCCEEDED(ret, "revcwait() Receiving RPC information")
-				log_print("RPC information received...\n");
+				DEBUG_FUNCTION_LINE("RPC information received...");
 
 				long long (*function)(int, int, int, int, int, int, int, int);
 				function = (long long int (*)(int, int, int, int, int, int, int, int)) ((void **) buffer)[0];
@@ -1166,20 +1282,21 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				r9 = ((int *) buffer)[7];
 				r10 = ((int *) buffer)[8];
 
-				log_print("Calling function...\n");
+				DEBUG_FUNCTION_LINE("Calling function...");
 				long long result = function(r3, r4, r5, r6, r7, r8, r9, r10);
-				log_printf("Function successfully called with return value: 0x%08x 0x%08x\n", (int) (result >> 32),
+				DEBUG_FUNCTION_LINE("Function called successfully: 0x%08x 0x%08x", (int) (result >> 32),
 						   (int) result);
 
-				log_print("Sending result...\n");
+				DEBUG_FUNCTION_LINE("Sending result...");
 				((long long *) buffer)[0] = result;
 				ret = sendwait(bss, clientfd, buffer, sizeof(long long));
 				ASSERT_FUNCTION_SUCCEEDED(ret, "sendwait() Sending return value")
-				log_print("Result successfully sent...\n");
+				DEBUG_FUNCTION_LINE("Result successfully sent...");
 
 				break;
 			}
 			case COMMAND_GET_SYMBOL: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_GET_SYMBOL");
 				int size = recvbyte(bss, clientfd);
 				CHECK_ERROR(size < 0)
 
@@ -1191,11 +1308,12 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				char *symbolName = (char *) (&buffer[0] + ((int *) buffer)[1]);
 
 				/* Get the symbol and store it in the buffer */
-				u32 module_handle, function_address;
-				OSDynLoad_Acquire(rplName, &module_handle);
+				OSDynLoad_Module module_handle;
+				unsigned int function_address;
+				OSDynLoad_Acquire(rplName, (void**)(&module_handle));
 
 				char data = (char) recvbyte(bss, clientfd);
-				OSDynLoad_FindExport(module_handle, data, symbolName, &function_address);
+				OSDynLoad_FindExport(module_handle, (OSDynLoad_ExportType)data, symbolName, (void**)(&function_address));
 
 				((int *) buffer)[0] = (int) function_address;
 				ret = sendwait(bss, clientfd, buffer, 4);
@@ -1204,6 +1322,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				break;
 			}
 			case COMMAND_MEMORY_SEARCH_32: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_MEMORY_SEARCH_32");
 				ret = recvwait(bss, clientfd, buffer, sizeof(int) * 3);
 				CHECK_ERROR(ret < 0);
 				int address = ((int *) buffer)[0];
@@ -1225,6 +1344,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				break;
 			}
 			case COMMAND_ADVANCED_MEMORY_SEARCH: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_ADVANCED_MEMORY_SEARCH");
 				// Receive the initial data
 				ret = recvwait(bss, clientfd, buffer, 6 * sizeof(int));
 				ASSERT_FUNCTION_SUCCEEDED(ret, "recvwait (memory search information)")
@@ -1278,30 +1398,35 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				break;
 			}
 			case COMMAND_EXECUTE_ASSEMBLY: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_EXECUTE_ASSEMBLY");
 				receiveString(bss, clientfd, (unsigned char *) buffer, DATA_BUFFER_SIZE);
 				executeAssembly(buffer, DATA_BUFFER_SIZE);
 
 				break;
 			}
 			case COMMAND_PAUSE_CONSOLE: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_PAUSE_CONSOLE");
 				writeConsoleState(PAUSED);
 
 				break;
 			}
 			case COMMAND_RESUME_CONSOLE: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_RESUME_CONSOLE");
 				writeConsoleState(RUNNING);
 
 				break;
 			}
 			case COMMAND_IS_CONSOLE_PAUSED: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_IS_CONSOLE_PAUSED");
 				bool paused = isConsolePaused();
-				log_printf("Paused: %d\n", paused);
+				DEBUG_FUNCTION_LINE("Paused: %d", paused);
 				ret = sendByte(bss, clientfd, (unsigned char) paused);
 				ASSERT_FUNCTION_SUCCEEDED(ret, "sendByte (sending paused console status)")
 
 				break;
 			}
 			case COMMAND_SERVER_VERSION: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_SERVER_VERSION");
 				char versionBuffer[50];
 				strcpy(versionBuffer, SERVER_VERSION);
 				int versionLength = strlen(versionBuffer);
@@ -1315,6 +1440,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				break;
 			}
 			case COMMAND_GET_OS_VERSION: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_GET_OS_VERSION");
 				((int *) buffer)[0] = (int) OS_FIRMWARE;
 				ret = sendwait(bss, clientfd, buffer, sizeof(int));
 				ASSERT_FUNCTION_SUCCEEDED(ret, "sendwait (OS version)");
@@ -1322,6 +1448,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				break;
 			}
 			case COMMAND_SET_DATA_BREAKPOINT: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_SET_DATA_BREAKPOINT");
 				// Read the data from the client
 				ret = recvwait(bss, clientfd, buffer, sizeof(int) + sizeof(bool) * 2);
 				ASSERT_FUNCTION_SUCCEEDED(ret, "recvwait (data breakpoint)");
@@ -1340,6 +1467,7 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				break;
 			}
 			case COMMAND_SET_INSTRUCTION_BREAKPOINT: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_SET_INSTRUCTION_BREAKPOINT");
 				// Read the address
 				ret = recvwait(bss, clientfd, buffer, sizeof(int));
 				ASSERT_FUNCTION_SUCCEEDED(ret, "recvwait (instruction breakpoint)");
@@ -1351,10 +1479,11 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				break;
 			}
 			case COMMAND_TOGGLE_BREAKPOINT: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_TOGGLE_BREAKPOINT");
 				// Read the address
 				ret = recvwait(bss, clientfd, buffer, sizeof(int));
 				ASSERT_FUNCTION_SUCCEEDED(ret, "recvwait (toggle breakpoint)");
-				u32 address = ((unsigned int *) buffer)[0];
+				unsigned int address = ((unsigned int *) buffer)[0];
 
 				struct Breakpoint *breakpoint = getBreakpoint(address, GENERAL_BREAKPOINTS_COUNT);
 
@@ -1371,11 +1500,13 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 				break;
 			}
 			case COMMAND_REMOVE_ALL_BREAKPOINTS: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_REMOVE_ALL_BREAKPOINTS");
 				removeAllBreakpoints();
 				break;
 			}
 			case COMMAND_GET_STACK_TRACE: {
-				log_print("Getting stack trace...\n");
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_GET_STACK_TRACE");
+				DEBUG_FUNCTION_LINE("Getting stack trace...");
 				struct node *stackTrace = getStackTrace(NULL);
 				int stackTraceLength = length(stackTrace);
 
@@ -1385,58 +1516,62 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 
 				struct node *currentStackTraceElement = stackTrace;
 				while (currentStackTraceElement != NULL) {
-					int address = (int) currentStackTraceElement->data;
-					log_printf("Stack trace element address: %08x\n", address);
+					DEBUG_FUNCTION_LINE("Stack trace element address: %08x", (int) currentStackTraceElement->data);
 					((int *) buffer)[bufferIndex++] = (int) currentStackTraceElement->data;
 
 					currentStackTraceElement = currentStackTraceElement->next;
 				}
 
-				log_printf("Sending stack trace with length %i\n", stackTraceLength);
+				DEBUG_FUNCTION_LINE("Sending stack trace with length %i", stackTraceLength);
 				ret = sendwait(bss, clientfd, buffer, sizeof(int) + stackTraceLength);
 				ASSERT_FUNCTION_SUCCEEDED(ret, "sendwait (stack trace)");
-
 				break;
 			}
 			case COMMAND_POKE_REGISTERS: {
-				log_print("Receiving poke registers data...\n");
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_POKE_REGISTERS");
+				DEBUG_FUNCTION_LINE("Receiving poke registers data...");
 				int gprSize = 4 * 32;
 				int fprSize = 8 * 32;
 				ret = recvwait(bss, clientfd, buffer, gprSize + fprSize);
-				log_print("Poking registers...\n");
+				DEBUG_FUNCTION_LINE("Poking registers...");
 				memcpy((void *) crashContext.gpr, (const void *) buffer, gprSize);
 				memcpy((void *) crashContext.fpr, (const void *) buffer, fprSize);
 
 				break;
 			}
 			case COMMAND_GET_ENTRY_POINT_ADDRESS: {
-				u32 *entryPointAddress = (u32 * ) * ((u32 * )OS_SPECIFICS->addr_OSTitle_main_entry);
-				((u32 *) buffer)[0] = (u32) entryPointAddress;
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_GET_ENTRY_POINT_ADDRESS");
+				unsigned int *entryPointAddress = (unsigned int * ) * ((unsigned int * )OS_SPECIFICS->addr_OSTitle_main_entry);
+				((unsigned int *) buffer)[0] = (unsigned int) entryPointAddress;
 				ret = sendwait(bss, clientfd, buffer, sizeof(int));
 				ASSERT_FUNCTION_SUCCEEDED(ret, "sendwait (Entry point address)");
 
 				break;
 			}
 			case COMMAND_RUN_KERNEL_COPY_SERVICE: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_RUN_KERNEL_COPY_SERVICE");
 				if (!kernelCopyServiceStarted) {
-					kernelCopyServiceStarted = true;
 					startKernelCopyService();
+					kernelCopyServiceStarted = kernelCopyServiceThread != nullptr;
 				}
 
 				break;
 			}
 			case COMMAND_PERSIST_ASSEMBLY: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_PERSIST_ASSEMBLY");
 				unsigned int length = receiveString(bss, clientfd, (unsigned char *) buffer, DATA_BUFFER_SIZE);
 				persistAssembly(buffer, length);
 
 				break;
 			}
 			case COMMAND_CLEAR_ASSEMBLY: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: COMMAND_CLEAR_ASSEMBLY");
 				clearAssembly();
 
 				break;
 			}
 			default: {
+				DEBUG_FUNCTION_LINE("TCP Gecko Command: default");
 				reportIllegalCommandByte(ret);
 
 				break;
@@ -1444,141 +1579,229 @@ static int processCommands(struct pygecko_bss_t *bss, int clientfd) {
 		}
 	}
 
+	DEBUG_FUNCTION_LINE("Stop ProcessCommands...");
+	return 0;
+
 	error:
 	bss->error = ret;
 	return 0;
 }
 
-int sockfd = -1, clientfd = -1, ret = 0, len;
-struct sockaddr_in socketAddress;
-struct pygecko_bss_t *bss;
+static int runTCPGeckoServer(CThread *cThread, void *argv) {
+	DEBUG_FUNCTION_LINE("Running TCP Gecko Server thread...");
+	auto *bss = (struct pygecko_bss_t *) argv;
 
-static int runTCPGeckoServer(int argc, void *argv) {
-	bss = (struct pygecko_bss_t *) argv;
-
-	setup_os_exceptions();
 	socket_lib_init();
 	initializeUDPLog();
 
-	while (true) {
+	while (!isStopTCPGeckoThread.load()) {
+		struct sockaddr_in socketAddress = {};
 		socketAddress.sin_family = AF_INET;
-		socketAddress.sin_port = 7331;
-		socketAddress.sin_addr.s_addr = 0;
+		socketAddress.sin_port = htons(7331);
+		socketAddress.sin_addr.s_addr = INADDR_ANY;
 
-		log_printf("socket()...\n");
-		sockfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-		CHECK_ERROR(sockfd == -1)
+		DEBUG_FUNCTION_LINE("socket()...");
+		const int sockfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		if (sockfd < 0) {
+			bss->error = errno;
+			if (!isStopTCPGeckoThread.load()) {
+				usleep(100000);
+			}
+			continue;
+		}
+		serverSocket.store(sockfd);
 
-		log_printf("bind()...\n");
-		ret = bind(sockfd, (struct sockaddr *) &socketAddress, (s32) 16);
-		CHECK_ERROR(ret < 0)
-
-		log_printf("listen()...\n");
-		ret = listen(sockfd, (s32) 20);
-		CHECK_ERROR(ret < 0)
-
-		while (true) {
-			len = 16;
-			log_printf("before accept()...\n");
-			clientfd = accept(sockfd, (struct sockaddr *) &socketAddress, (s32 * ) & len);
-			log_printf("after accept()...\n");
-			CHECK_ERROR(clientfd == -1)
-			log_printf("commands()...\n");
-			ret = processCommands(bss, clientfd);
-			CHECK_ERROR(ret < 0)
-			socketclose(clientfd);
-			clientfd = -1;
-
-			log_printf("GX2WaitForVsync() inner...\n");
-			GX2WaitForVsync();
+		const int reuseAddress = 1;
+		if (setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &reuseAddress, sizeof(reuseAddress)) < 0) {
+			DEBUG_FUNCTION_LINE_ERR("setsockopt(SO_REUSEADDR) failed: %d", errno);
 		}
 
-		error:
-		log_printf("error, closing connection...\n");
-		if (clientfd != -1)
-			socketclose(clientfd);
-		if (sockfd != -1)
-			socketclose(sockfd);
-		bss->error = ret;
+		DEBUG_FUNCTION_LINE("bind()...");
+		if (bind(sockfd, (struct sockaddr *) &socketAddress, sizeof(socketAddress)) < 0) {
+			bss->error = errno;
+			DEBUG_FUNCTION_LINE_ERR("bind() failed: %d", errno);
+			closeSocket(serverSocket);
+			if (!isStopTCPGeckoThread.load()) {
+				usleep(100000);
+			}
+			continue;
+		}
 
-		// Fix the console freezing when e.g. going to the friend list
-		log_printf("GX2WaitForVsync() outer...\n");
-		GX2WaitForVsync();
+		DEBUG_FUNCTION_LINE("listen()...");
+		if (listen(sockfd, 20) < 0) {
+			bss->error = errno;
+			DEBUG_FUNCTION_LINE_ERR("listen() failed: %d", errno);
+			closeSocket(serverSocket);
+			if (!isStopTCPGeckoThread.load()) {
+				usleep(100000);
+			}
+			continue;
+		}
+
+		const int serverFlags = fcntl(sockfd, F_GETFL, 0);
+		if (serverFlags >= 0) {
+			fcntl(sockfd, F_SETFL, serverFlags | O_NONBLOCK);
+		}
+
+		while (!isStopTCPGeckoThread.load()) {
+			socklen_t len = sizeof(socketAddress);
+			DEBUG_FUNCTION_LINE("before accept()...");
+			const int clientfd = accept(sockfd, (struct sockaddr *) &socketAddress, &len);
+			if (clientfd < 0) {
+				if (errno == EWOULDBLOCK || errno == EAGAIN) {
+					usleep(100000);
+					continue;
+				}
+
+				if (!isStopTCPGeckoThread.load()) {
+					bss->error = errno;
+					DEBUG_FUNCTION_LINE_ERR("accept() failed: %d", errno);
+				}
+				break;
+			}
+
+			activeClientSocket.store(clientfd);
+			if (isStopTCPGeckoThread.load()) {
+				closeSocket(activeClientSocket);
+				break;
+			}
+
+			const int clientFlags = fcntl(clientfd, F_GETFL, 0);
+			if (clientFlags >= 0) {
+				fcntl(clientfd, F_SETFL, clientFlags & ~O_NONBLOCK);
+			}
+			DEBUG_FUNCTION_LINE("after accept()...");
+			DEBUG_FUNCTION_LINE("commands()...");
+			isConnecting.store(true);
+
+			snprintf(connectionIp, sizeof(connectionIp), "%s", inet_ntoa(socketAddress.sin_addr));
+			DEBUG_FUNCTION_LINE("Connection accepted from: %s", connectionIp);
+
+			static char textBuf[64] = {};
+			snprintf(textBuf, sizeof(textBuf), "TCPGecko is now connected to %s!", connectionIp);
+			NotificationModule_AddInfoNotification(textBuf);
+			processCommands(cThread, bss, clientfd);
+			closeSocket(activeClientSocket);
+
+			isConnecting.store(false);
+
+			if (!isStopTCPGeckoThread.load()) {
+				snprintf(textBuf, sizeof(textBuf), "TCPGecko disconnected from %s", connectionIp);
+				NotificationModule_AddInfoNotification(textBuf);
+			}
+		}
+
+		closeSocket(activeClientSocket);
+		closeSocket(serverSocket);
 	}
 
+	closeTCPGeckoSockets();
+	isConnecting.store(false);
+	connectionIp[0] = '\0';
+	socket_lib_finish();
+	DEBUG_FUNCTION_LINE("Stop RunTCPGeckoServer...");
 	return 0;
 }
 
-static s32 startTCPGeckoThread(s32 argc, void *argv) {
-	log_print("Starting TCP Gecko thread...\n");
+bool isTCPGeckoMutexCodeHandlerEnable = true;
 
-	// Run the TCP Gecko Installer server
-	struct pygecko_bss_t *bss;
+int startTCPGeckoThread(CThread *cThread, void *argv) {
+	DEBUG_FUNCTION_LINE("Starting TCP Gecko thread...");
+	isStopTCPGeckoThread.store(false);
+	closeTCPGeckoSockets();
 
-	bss = (struct pygecko_bss_t *) memalign(0x40, sizeof(struct pygecko_bss_t));
-	if (bss == 0)
-		return (s32) 0;
+	// Run the TCP Gecko server on a dedicated thread.
+	struct pygecko_bss_t *bss =
+			(struct pygecko_bss_t *) memalign(0x40, sizeof(struct pygecko_bss_t));
+	if (bss == nullptr) {
+		DEBUG_FUNCTION_LINE_ERR("Failed to allocate the TCPGecko server state");
+		return 0;
+	}
 	memset(bss, 0, sizeof(struct pygecko_bss_t));
 
-	if (OSCreateThread(&bss->thread, (s32 (*)(s32, void *)) runTCPGeckoServer, 1, bss,
-					   (u32) bss->stack + sizeof(bss->stack),
-					   sizeof(bss->stack), 0,
-					   0xc) == 1) {
-		OSResumeThread(&bss->thread);
-	} else {
+	bss->thread = CThread::create(runTCPGeckoServer, bss, OS_THREAD_ATTRIB_AFFINITY_ANY, 0);
+	if (bss->thread == nullptr || bss->thread->getThread() == nullptr) {
+		DEBUG_FUNCTION_LINE_ERR("Failed to create the TCPGecko server thread");
+		delete bss->thread;
 		free(bss);
+		return 0;
+	}
+	OSMemoryBarrier();
+	bss->thread->resumeThread();
+	DEBUG_FUNCTION_LINE("TCP Gecko thread started...");
+
+	void (*codeHandlerFunction)() = nullptr;
+	if (isCodeHandlerInstalled) {
+		DEBUG_FUNCTION_LINE("Code handler installed...");
+		codeHandlerFunction = (void (*)()) CODE_HANDLER_INSTALL_ADDRESS;
+
+		DEBUG_FUNCTION_LINE("Clear code list...");
+		static unsigned char buffer[0xA600] = {};
+		kernelCopyData((unsigned char *) CODE_LIST_START_ADDRESS, buffer, sizeof(buffer));
+		DEBUG_FUNCTION_LINE("Clear code list done\n");
+	} else {
+		DEBUG_FUNCTION_LINE("Code handler not installed...");
 	}
 
-	log_print("TCP Gecko thread started...\n");
+	while (!isStopTCPGeckoThread.load()) {
+		OSSleepTicks(OSMicrosecondsToTicks(9000));
+		cThread->setThreadPriority(TCPGeckoThreadPriority);
 
-	// Execute the code handler if it is installed
-	if (isCodeHandlerInstalled) {
-		log_print("Code handler installed...\n");
-		void (*codeHandlerFunction)() = (void (*)()) CODE_HANDLER_INSTALL_ADDRESS;
-
-		while (true) {
-			usleep(9000);
-
-			// considerApplyingSDCheats();
-			// log_print("Running code handler...\n");
+		if (codeHandlerFunction != nullptr) {
 			codeHandlerFunction();
-			// log_print("Code handler done executing...\n");
+		}
 
-			if (assemblySize > 0) {
-				executeAssembly();
+		if (assemblySize > 0) {
+			std::mutex assemblyMutex;
+			if (isTCPGeckoMutexCodeHandlerEnable) {
+				assemblyMutex.lock();
 			}
-
-			if (areSDCheatsEnabled) {
-				considerApplyingSDCheats();
+			executeAssembly();
+			if (isTCPGeckoMutexCodeHandlerEnable) {
+				assemblyMutex.unlock();
 			}
 		}
-	} else {
-		log_print("Code handler not installed...\n");
+
+		if (areSDCheatsEnabled) {
+			considerApplyingSDCheats();
+		}
 	}
 
-	return (s32) 0;
+	stopTCPGeckoThread();
+	DEBUG_FUNCTION_LINE("Delete server thread...");
+	delete bss->thread;
+	bss->thread = nullptr;
+	OSMemoryBarrier();
+
+	if (client != nullptr) {
+		FSDelClient((FSClient *) client, FS_ERROR_FLAG_NONE);
+		free(client);
+		client = nullptr;
+	}
+	if (commandBlock != nullptr) {
+		free(commandBlock);
+		commandBlock = nullptr;
+	}
+
+	free(bss);
+	kernelCopyServiceStarted = false;
+	clearAssembly();
+	stopKernelCopyService();
+	DEBUG_FUNCTION_LINE("Stop KernelCopyService...");
+
+	DEBUG_FUNCTION_LINE("Stop StartTCPGeckoThread...");
+	return 0;
 }
 
-void startTCPGecko() {
-	log_print("Starting TCP Gecko...\n");
+void stopTCPGeckoThread() {
+	isStopTCPGeckoThread.store(true);
+	interruptTCPGeckoSockets();
+}
 
-	// Force the debugger to be initialized by default
-	// writeInt((unsigned int) (OSIsDebuggerInitialized + 0x1C), 0x38000001); // li r3, 1
+bool isTCPGeckoConnecting() {
+	return isConnecting.load();
+}
 
-	unsigned int stack = (unsigned int) memalign(0x40, 0x100);
-	ASSERT_ALLOCATED(stack, "TCP Gecko stack")
-	stack += 0x100;
-	void *thread = memalign(0x40, 0x1000);
-	ASSERT_ALLOCATED(thread, "TCP Gecko thread")
-
-	int status = OSCreateThread(thread, startTCPGeckoThread, (s32) 1,
-								NULL, (s32)(stack + sizeof(stack)),
-								sizeof(stack), 0,
-								(OS_THREAD_ATTR_AFFINITY_CORE1 | OS_THREAD_ATTR_PINNED_AFFINITY |
-								 OS_THREAD_ATTR_DETACH));
-	ASSERT_INTEGER(status, 1, "Creating TCP Gecko thread")
-	// OSSetThreadName(thread, "TCP Gecko");
-	OSResumeThread(thread);
-
-	log_print("TCP Gecko started...\n");
+const char *getConnectionIp() {
+	return connectionIp[0] != '\0' ? connectionIp : nullptr;
 }

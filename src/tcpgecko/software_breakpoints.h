@@ -3,8 +3,9 @@
 #ifndef TCPGECKO_BREAKPOINT_EXECUTE_H
 #define TCPGECKO_BREAKPOINT_EXECUTE_H
 
+#include <coreinit/exception.h>
 #include "utilities.h"
-#include "../system/exception_handler.h"
+#include "tcpgecko/libs/system/exception_handler.h"
 
 #define OS_EXCEPTION_DSI 		2
 #define OS_EXCEPTION_ISI 		3
@@ -13,11 +14,10 @@
 #define OS_EXCEPTION_MODE_THREAD               1
 #define OS_EXCEPTION_MODE_GLOBAL               2
 #define OS_EXCEPTION_MODE_THREAD_ALL_CORES     3
-#define OS_EXCEPTION_MODE_GLOBAL_ALL_CORES     4
 
 struct Breakpoint {
-	u32 address;
-	u32 instruction;
+	unsigned int address;
+	unsigned int instruction;
 };
 
 #define INSTRUCTION_TRAP 0x7FE00008 // https://stackoverflow.com/a/10286705/3764804
@@ -29,14 +29,14 @@ struct Breakpoint {
 #define GENERAL_BREAKPOINTS_COUNT 10
 #define STEP_BREAKPOINTS_COUNT 2
 
-unsigned char ProgramHandler_Debug(void *interruptedContext) {
+int ProgramHandler_Debug(OSContext *nterruptedContext) {
 	OSFatal("Hi");
 
 	return 0;
 }
 
 void installBreakpointHandler() {
-	OSSetExceptionCallbackEx((u8) OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, (u8) OS_EXCEPTION_PROGRAM, ProgramHandler_Debug);
+	OSSetExceptionCallbackEx((OSExceptionMode) OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, (OSExceptionType) OS_EXCEPTION_PROGRAM, ProgramHandler_Debug);
 }
 
 struct Breakpoint breakpoints[GENERAL_BREAKPOINTS_COUNT + STEP_BREAKPOINTS_COUNT];
@@ -58,15 +58,15 @@ void removeAllBreakpoints() {
 	}
 }
 
-struct Breakpoint *setBreakpoint(struct Breakpoint *breakpoint, u32 address) {
+struct Breakpoint *setBreakpoint(struct Breakpoint *breakpoint, unsigned int address) {
 	breakpoint->address = address;
-	breakpoint->instruction = *(u32 *) address;
-	writeCode(address, (u32) INSTRUCTION_TRAP);
+	breakpoint->instruction = *(unsigned int *) address;
+	writeCode(address, (unsigned int) INSTRUCTION_TRAP);
 
 	return breakpoint;
 }
 
-struct Breakpoint *getBreakpoint(u32 address, int size) {
+struct Breakpoint *getBreakpoint(unsigned int address, int size) {
 	for (int index = 0; index < GENERAL_BREAKPOINTS_COUNT; index++) {
 		if (breakpoints[index].address == address) {
 			return &breakpoints[index];
@@ -76,8 +76,8 @@ struct Breakpoint *getBreakpoint(u32 address, int size) {
 	return NULL;
 }
 
-void pokeRegisters(OSContext context, uint32_t gpr[32], double fpr[32]) {
-	memcpy(&context.gpr, &gpr, 32 * sizeof(uint32_t));
+void pokeRegisters(OSContext context, unsigned int gpr[32], double fpr[32]) {
+	memcpy(&context.gpr, &gpr, 32 * sizeof(unsigned int));
 	// memcpy(&context.fpr, &fpr, sizeof(fpr));
 }
 
@@ -92,7 +92,7 @@ struct Breakpoint *allocateBreakpoint() {
 }
 
 // TODO
-u32 stepSource;
+unsigned int stepSource;
 
 void RestoreStepInstructions() {
 	writeCode(breakpoints[STEP1].address, breakpoints[STEP1].instruction);
@@ -106,20 +106,20 @@ void RestoreStepInstructions() {
 
 	struct Breakpoint *breakpoint = getBreakpoint(stepSource, GENERAL_BREAKPOINTS_COUNT);
 	if (breakpoint) {
-		writeCode(breakpoint->address, (u32) INSTRUCTION_TRAP);
+		writeCode(breakpoint->address, (unsigned int) INSTRUCTION_TRAP);
 	}
 }
 
-u32 getInstruction(u32 address) {
+unsigned int getInstruction(unsigned int address) {
 	struct Breakpoint *breakpoint = getBreakpoint(address, GENERAL_BREAKPOINTS_COUNT + STEP_BREAKPOINTS_COUNT);
 	if (breakpoint != NULL) {
 		return breakpoint->instruction;
 	}
 
-	return *(u32 *) address;
+	return *(unsigned int *) address;
 }
 
-struct Breakpoint *getBreakpointRange(u32 address, u32 length, struct Breakpoint *previousBreakpoint) {
+struct Breakpoint *getBreakpointRange(unsigned int address, unsigned int length, struct Breakpoint *previousBreakpoint) {
 	unsigned long startingIndex = 0;
 	if (previousBreakpoint) {
 		startingIndex = (previousBreakpoint - breakpoints) + 1;
@@ -140,17 +140,17 @@ struct Breakpoint *getBreakpointRange(u32 address, u32 length, struct Breakpoint
 OSContext crashContext;
 
 void predictStepAddresses(bool stepOver) {
-	u32 currentAddress = crashContext.srr0;
-	u32 instruction = getInstruction(currentAddress);
+	unsigned int currentAddress = crashContext.srr0;
+	unsigned int instruction = getInstruction(currentAddress);
 
 	struct Breakpoint *step1 = &breakpoints[STEP1];
 	struct Breakpoint *step2 = &breakpoints[STEP2];
 	step1->address = currentAddress + 4;
 	step2->address = 0;
 
-	u8 opcode = instruction >> 26;
+	unsigned char opcode = instruction >> 26;
 	if (opcode == 19) {
-		u16 XO = (instruction >> 1) & 0x3FF;
+		unsigned short XO = (instruction >> 1) & 0x3FF;
 		bool LK = instruction & 1;
 		if (!LK || !stepOver) {
 			if (XO == 16) step2->address = crashContext.lr; // bclr
@@ -159,7 +159,7 @@ void predictStepAddresses(bool stepOver) {
 	} else if (opcode == 18) { //b
 		bool AA = instruction & 2;
 		bool LK = instruction & 1;
-		u32 LI = instruction & 0x3FFFFFC;
+		unsigned int LI = instruction & 0x3FFFFFC;
 		if (!LK || !stepOver) {
 			if (AA) step1->address = LI;
 			else {
@@ -170,7 +170,7 @@ void predictStepAddresses(bool stepOver) {
 	} else if (opcode == 16) { //bc
 		bool AA = instruction & 2;
 		bool LK = instruction & 1;
-		u32 BD = instruction & 0xFFFC;
+		unsigned int BD = instruction & 0xFFFC;
 		if (!LK || !stepOver) {
 			if (AA) step2->address = BD;
 			else {
@@ -181,16 +181,16 @@ void predictStepAddresses(bool stepOver) {
 	}
 }
 
-void ReportCrash(u32 msg) {
+void ReportCrash(unsigned int msg) {
 	/*crashState = CRASH_STATE_UNRECOVERABLE;
 
 	struct OSMessage messageStruct;
 	messageStruct.message = msg;
-	messageStruct.data0 = (u32) & crashContext;
+	messageStruct.data0 = (unsigned int) & crashContext;
 	messageStruct.data1 = sizeof(crashContext);
 	OSSendMessage(&serverQueue, &messageStruct, OS_MESSAGE_BLOCK);
 	while (true) {
-		OSSleepTicks((u64) 1000000);
+		OSSleepTicks((unsigned long long int) 1000000);
 	}*/
 }
 
@@ -201,8 +201,8 @@ void ReportCrash(u32 msg) {
 	}
 
 	// Special case, the twu instruction at the start
-	if (crashContext.srr0 == (u32) entryPoint + 0x48) {
-		writeCode(crashContext.srr0, (u32) INSTRUCTION_NOP);
+	if (crashContext.srr0 == (unsigned int) entryPoint + 0x48) {
+		writeCode(crashContext.srr0, (unsigned int) INSTRUCTION_NOP);
 	}
 
 	if (stepState == STEP_STATE_RUNNING || stepState == STEP_STATE_STEPPING) {
@@ -210,7 +210,7 @@ void ReportCrash(u32 msg) {
 
 		OSMessage message;
 		message.message = SERVER_MESSAGE_PROGRAM;
-		message.data0 = (u32) & crashContext;
+		message.data0 = (unsigned int) & crashContext;
 		message.data1 = sizeof(crashContext);
 		OSSendMessage(&serverQueue, &message, OS_MESSAGE_BLOCK);
 		OSReceiveMessage(&clientQueue, &message, OS_MESSAGE_BLOCK);
@@ -224,17 +224,17 @@ void ReportCrash(u32 msg) {
 			writeCode(breakpoint->address, breakpoint->instruction);
 		}
 
-		PredictStepAddresses((u32) message.message == CLIENT_MESSAGE_STEP_OVER);
-		breakpoints[STEP1].instruction = *(u32 * )(breakpoints[STEP1].address);
+		PredictStepAddresses((unsigned int) message.message == CLIENT_MESSAGE_STEP_OVER);
+		breakpoints[STEP1].instruction = *(unsigned int * )(breakpoints[STEP1].address);
 		writeCode(breakpoints[STEP1].address, TRAP);
 		if (breakpoints[STEP2].address) {
-			breakpoints[STEP2].instruction = *(u32 * )(breakpoints[STEP2].address);
+			breakpoints[STEP2].instruction = *(unsigned int * )(breakpoints[STEP2].address);
 			writeCode(breakpoints[STEP2].address, TRAP);
 		}
 
 		stepSource = crashContext.srr0;
 
-		if ((u32) message.message == CLIENT_MESSAGE_CONTINUE) stepState = STEP_STATE_CONTINUE;
+		if ((unsigned int) message.message == CLIENT_MESSAGE_CONTINUE) stepState = STEP_STATE_CONTINUE;
 		else stepState = STEP_STATE_STEPPING;
 	} else if (stepState == STEP_STATE_CONTINUE) {
 		RestoreStepInstructions();

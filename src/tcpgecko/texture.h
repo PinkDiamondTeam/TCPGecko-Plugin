@@ -1,28 +1,27 @@
 #pragma once
 
-#include "../common/fs_defs.h"
-#include "../utils/logger.h"
-#include "../dynamic_libs/os_functions.h"
+#include "tcpgecko/libs/common/fs_defs.h"
+#include "utils/logger.h"
 #include <gd.h>
 
 typedef struct
 {
-	u32 img_size;
-	u32 img_id;
+	unsigned int img_size;
+	unsigned int img_id;
 	void * img_data;
 } JpegData;
 
 typedef struct _R8G8B8A8_COLOR {
-	u8 R, G, B, A;
+	unsigned char R, G, B, A;
 } R8G8B8A8_COLOR;
 
-void UnormR8G8B8A8TogdImage(gdImagePtr *gdImgTmp, void *image_data, u32 width, u32 rows, u32 pitch) {
+void UnormR8G8B8A8TogdImage(gdImagePtr *gdImgTmp, void *image_data, unsigned int width, unsigned int rows, unsigned int pitch) {
 	*gdImgTmp = gdImageCreateTrueColor(width / 2, rows / 2);
 
 	R8G8B8A8_COLOR *buffer = (R8G8B8A8_COLOR *) image_data;
 	R8G8B8A8_COLOR val;
-	for (u32 row = 0; row < rows; ++row) {
-		for (u32 x = 0; x < width; ++x) {
+	for (unsigned int row = 0; row < rows; ++row) {
+		for (unsigned int x = 0; x < width; ++x) {
 			val = buffer[row * pitch + x];
 			gdImageSetPixel(*gdImgTmp, x / 2, row / 2, gdTrueColor(val.R, val.G, val.B));
 			++x;
@@ -31,32 +30,32 @@ void UnormR8G8B8A8TogdImage(gdImagePtr *gdImgTmp, void *image_data, u32 width, u
 	}
 }
 
-void UnormR8G8B8A82Yuv420p(u8 **destination_, void *image_data, int *dest_img_size, u32 width, u32 height, u32 pitch) {
-	u32 image_size = width * height;
-	u32 upos = image_size;
-	u32 vpos = upos + upos / 4;
+void UnormR8G8B8A82Yuv420p(unsigned char **destination_, void *image_data, int *dest_img_size, unsigned int width, unsigned int height, unsigned int pitch) {
+	unsigned int image_size = width * height;
+	unsigned int upos = image_size;
+	unsigned int vpos = upos + upos / 4;
 	*dest_img_size = (vpos + upos / 4);
 	if (*destination_) {
 		free(destination_);
 	}
-	*destination_ = (u8 *) malloc(sizeof(u8) * *dest_img_size);
-	u8 *destination = *destination_;
+	*destination_ = (unsigned char *) malloc(sizeof(unsigned char) * *dest_img_size);
+	unsigned char *destination = *destination_;
 	if (!destination) {
 		*dest_img_size = 0;
 		return;
 	}
-	log_printf("allocated %d \n", *dest_img_size);
+	DEBUG_FUNCTION_LINE("allocated %d ", *dest_img_size);
 
 	R8G8B8A8_COLOR *buffer = (R8G8B8A8_COLOR *) image_data;
 
-	u32 i = 0;
+	unsigned int i = 0;
 
-	for (u32 line = 0; line < height; ++line) {
+	for (unsigned int line = 0; line < height; ++line) {
 		if (!(line % 2)) {
-			for (u32 x = 0; x < width; x += 2) {
-				u8 r = buffer[line * pitch + x].R;
-				u8 g = buffer[line * pitch + x].G;
-				u8 b = buffer[line * pitch + x].B;
+			for (unsigned int x = 0; x < width; x += 2) {
+				unsigned char r = buffer[line * pitch + x].R;
+				unsigned char g = buffer[line * pitch + x].G;
+				unsigned char b = buffer[line * pitch + x].B;
 
 				destination[i++] = ((66 * r + 129 * g + 25 * b) >> 8) + 16;
 
@@ -70,24 +69,24 @@ void UnormR8G8B8A82Yuv420p(u8 **destination_, void *image_data, int *dest_img_si
 				destination[i++] = ((66 * r + 129 * g + 25 * b) >> 8) + 16;
 			}
 		} else {
-			for (u32 x = 0; x < width; x += 1) {
-				u8 r = buffer[line * pitch + x].R;
-				u8 g = buffer[line * pitch + x].G;
-				u8 b = buffer[line * pitch + x].B;
+			for (unsigned int x = 0; x < width; x += 1) {
+				unsigned char r = buffer[line * pitch + x].R;
+				unsigned char g = buffer[line * pitch + x].G;
+				unsigned char b = buffer[line * pitch + x].B;
 
 				destination[i++] = ((66 * r + 129 * g + 25 * b) >> 8) + 16;
 			}
 		}
 	}
 	sleep(1);
-	log_printf("done %d \n", *dest_img_size);
+	DEBUG_FUNCTION_LINE("done %d ", *dest_img_size);
 }
 
-void UnormR10G10B10A2TogdImage(gdImagePtr *gdImgTmp, void *image_data, u32 width, u32 rows, u32 pitch) {
-	u32 *buffer = (u32 *) image_data;
-	u32 val = 0;
-	for (u32 row = 0; row < rows; ++row) {
-		for (u32 x = 0; x < width; ++x) {
+void UnormR10G10B10A2TogdImage(gdImagePtr *gdImgTmp, void *image_data, unsigned int width, unsigned int rows, unsigned int pitch) {
+	unsigned int *buffer = (unsigned int *) image_data;
+	unsigned int val = 0;
+	for (unsigned int row = 0; row < rows; ++row) {
+		for (unsigned int x = 0; x < width; ++x) {
 			/*
 				R ((test >> 24) & 0xFF))
 				G ((test >> 14) & 0xFF))

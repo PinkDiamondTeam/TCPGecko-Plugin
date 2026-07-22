@@ -12,20 +12,20 @@ typedef struct OSThreadQueue {
 	OSThread *head;
 	OSThread *tail;
 	void *parentStruct;
-	u32 reserved;
+	unsigned int reserved;
 } OSThreadQueue;
 
 typedef struct OSMessage {
-	u32 message;
-	u32 data0;
-	u32 data1;
-	u32 data2;
+	unsigned int message;
+	unsigned int data0;
+	unsigned int data1;
+	unsigned int data2;
 } OSMessage;
 
 typedef struct OSMessageQueue {
-	u32 tag;
+	unsigned int tag;
 	char *name;
-	u32 reserved;
+	unsigned int reserved;
 
 	OSThreadQueue sendQueue;
 	OSThreadQueue recvQueue;
@@ -38,44 +38,44 @@ typedef struct OSMessageQueue {
 typedef struct OSContext {
 	char tag[8];
 
-	u32 gpr[32];
+	unsigned int gpr[32];
 
-	u32 cr;
-	u32 lr;
-	u32 ctr;
-	u32 xer;
+	unsigned int cr;
+	unsigned int lr;
+	unsigned int ctr;
+	unsigned int xer;
 
-	u32 srr0;
-	u32 srr1;
+	unsigned int srr0;
+	unsigned int srr1;
 
-	u32 ex0;
-	u32 ex1;
+	unsigned int ex0;
+	unsigned int ex1;
 
-	u32 exception_type;
-	u32 reserved;
+	unsigned int exception_type;
+	unsigned int reserved;
 
 	double fpscr;
 	double fpr[32];
 
-	u16 spinLockCount;
-	u16 state;
+	unsigned short spinLockCount;
+	unsigned short state;
 
-	u32 gqr[8];
-	u32 pir;
+	unsigned int gqr[8];
+	unsigned int pir;
 	double psf[32];
 
-	u64 coretime[3];
-	u64 starttime;
+	unsigned long long int coretime[3];
+	unsigned long long int starttime;
 
-	u32 error;
-	u32 attributes;
+	unsigned int error;
+	unsigned int attributes;
 
-	u32 pmc1;
-	u32 pmc2;
-	u32 pmc3;
-	u32 pmc4;
-	u32 mmcr0;
-	u32 mmcr1;
+	unsigned int pmc1;
+	unsigned int pmc2;
+	unsigned int pmc3;
+	unsigned int pmc4;
+	unsigned int mmcr0;
+	unsigned int mmcr1;
 } OSContext;
 
 typedef int (*ThreadFunc)(int argc, void *argv);
@@ -83,9 +83,9 @@ typedef int (*ThreadFunc)(int argc, void *argv);
 typedef struct OSThread {
 	OSContext context;
 
-	u32 txtTag;
-	u8 state;
-	u8 attr;
+	unsigned int txtTag;
+	unsigned char state;
+	unsigned char attr;
 
 	short threadId;
 	int suspend;

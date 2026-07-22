@@ -1,35 +1,56 @@
 #pragma once
 
-#include "../kernel/syscalls.h"
+#include <atomic>
+#include <coreinit/cache.h>
+#include <coreinit/debug.h>
+#include <coreinit/memorymap.h>
+#include <coreinit/thread.h>
+#include <mutex>
+#include <string.h>
 #include "assertions.h"
-#include "../dynamic_libs/os_functions.h"
+#include "TCPGeckoControl.hpp"
 #include "tcp_gecko.h"
-#include "../utils/logger.h"
+#include "tcpgecko/libs/kernel/syscalls.h"
+#include "utils/CThread.h"
+#include "utils/logger.h"
 
-// TODO Variable size, not hard-coded
-unsigned char *kernelCopyBufferOld[DATA_BUFFER_SIZE];
+// The kernel copy syscall needs a stable source address. Always stage data in
+// this global buffer before translating the address and invoking the syscall.
+alignas(0x40) static unsigned char kernelCopyStagingBuffer[DATA_BUFFER_SIZE];
+static std::mutex kernelCopyStagingMutex;
 
-void kernelCopyData(unsigned char *destinationBuffer, unsigned char *sourceBuffer, unsigned int length) {
-	if (length > DATA_BUFFER_SIZE) {
-		OSFatal("Kernel copy buffer size exceeded");
+void kernelCopyData(unsigned char *destinationBuffer, const unsigned char *sourceBuffer, unsigned int length) {
+	std::lock_guard<std::mutex> lock(kernelCopyStagingMutex);
+
+	unsigned int offset = 0;
+	while (offset < length) {
+		const unsigned int remaining = length - offset;
+		const unsigned int chunkSize =
+				remaining > sizeof(kernelCopyStagingBuffer) ? sizeof(kernelCopyStagingBuffer) : remaining;
+
+		memcpy(kernelCopyStagingBuffer, sourceBuffer + offset, chunkSize);
+		DCFlushRange(kernelCopyStagingBuffer, chunkSize);
+
+		unsigned char *chunkDestination = destinationBuffer + offset;
+		SC0x25_KernelCopyData(OSEffectiveToPhysical((uint32_t) chunkDestination),
+							  OSEffectiveToPhysical((uint32_t) kernelCopyStagingBuffer),
+							  chunkSize);
+		DCFlushRange(chunkDestination, chunkSize);
+
+		offset += chunkSize;
 	}
-
-	memcpy(kernelCopyBufferOld, sourceBuffer, length);
-	SC0x25_KernelCopyData((unsigned int) OSEffectiveToPhysical(destinationBuffer), (unsigned int) &kernelCopyBufferOld,
-						  length);
-	DCFlushRange(destinationBuffer, (u32) length);
 }
 
 unsigned char *kernelCopyBuffer[sizeof(int)];
 
 void kernelCopyInt(unsigned char *destinationBuffer, unsigned char *sourceBuffer, unsigned int length) {
 	memcpy(kernelCopyBuffer, sourceBuffer, length);
-	unsigned int destinationAddress = (unsigned int) OSEffectiveToPhysical(destinationBuffer);
-	SC0x25_KernelCopyData(destinationAddress, (unsigned int) &kernelCopyBuffer, length);
-	DCFlushRange(destinationBuffer, (u32) length);
+	unsigned int destinationAddress = (unsigned int) OSEffectiveToPhysical((uint32_t)destinationBuffer);
+	SC0x25_KernelCopyData(destinationAddress, OSEffectiveToPhysical((unsigned int)&kernelCopyBuffer), length);
+	DCFlushRange(destinationBuffer, (unsigned int) length);
 }
 
-void writeKernelMemory(const void *address, uint32_t value) {
+void writeKernelMemory(const void *address, unsigned int value) {
 	((int *) kernelCopyBuffer)[0] = value;
 	kernelCopyInt((unsigned char *) address, (unsigned char *) kernelCopyBuffer, sizeof(int));
 }
@@ -37,11 +58,9 @@ void writeKernelMemory(const void *address, uint32_t value) {
 int readKernelMemory(const void *address) {
 	// For addresses in that range use Chadderz' function to avoid crashing
 	if (address > (const void *) 0xF0000000) {
-		log_print("Using Chadderz' kern_read()...\n");
 		return kern_read(address);
 	}
 
-	log_print("Using dimok's kernelCopy()...\n");
 	unsigned char *readBuffer[sizeof(int)];
 	kernelCopyInt((unsigned char *) readBuffer, (unsigned char *) address, sizeof(int));
 
@@ -50,13 +69,17 @@ int readKernelMemory(const void *address) {
 
 #define KERNEL_COPY_SOURCE_ADDRESS 0x10100000
 
-s32 kernelCopyService(s32 argc, void *argv) {
-	while (true) {
+CThread *kernelCopyServiceThread = nullptr;
+std::atomic_bool kernelCopyServiceRunning{false};
+
+int kernelCopyService(CThread *cThread, void *arg) {
+	while (kernelCopyServiceRunning.load()) {
+		cThread->setThreadPriority(TCPGeckoThreadPriority);
 		// Read the destination address from the source address
 		int destinationAddress = *(int *) KERNEL_COPY_SOURCE_ADDRESS;
 
 		// Avoid crashing
-		if (OSIsAddressValid((const void *) destinationAddress)) {
+		if (OSIsAddressValid((uint32_t) destinationAddress)) {
 			// Perform memory copy
 			unsigned char *valueBuffer = (unsigned char *) (KERNEL_COPY_SOURCE_ADDRESS + 4);
 			kernelCopyInt((unsigned char *) destinationAddress, valueBuffer, 4);
@@ -65,31 +88,41 @@ s32 kernelCopyService(s32 argc, void *argv) {
 			*(int *) KERNEL_COPY_SOURCE_ADDRESS = 0;
 			*(((int *) KERNEL_COPY_SOURCE_ADDRESS) + 1) = 0;
 		}
+		OSSleepTicks(OSMicrosecondsToTicks(1000));
 	}
-
-	// This is here to avoid the warning
 	return 0;
 }
 
 void startKernelCopyService() {
-	unsigned int stack = (unsigned int) memalign(0x40, 0x100);
+	if (kernelCopyServiceThread != nullptr) {
+		return;
+	}
 
-	if (stack != 0) {
-		stack += 0x100;
-		void *thread = memalign(0x40, 0x1000);
-		ASSERT_ALLOCATED(thread, "Kernel copy thread")
+	kernelCopyServiceRunning.store(true);
+	kernelCopyServiceThread = CThread::create(kernelCopyService, nullptr, CThread::eAttributeNone, 0);
+	if (kernelCopyServiceThread == nullptr || kernelCopyServiceThread->getThread() == nullptr) {
+		delete kernelCopyServiceThread;
+		kernelCopyServiceThread = nullptr;
+		kernelCopyServiceRunning.store(false);
+		return;
+	}
+	OSMemoryBarrier();
+	kernelCopyServiceThread->resumeThread();
+}
 
-		int status = OSCreateThread(thread, kernelCopyService, 1, NULL, (u32) stack + sizeof(stack), sizeof(stack), 31,
-									OS_THREAD_ATTR_AFFINITY_CORE1 | OS_THREAD_ATTR_PINNED_AFFINITY |
-									OS_THREAD_ATTR_DETACH);
-		ASSERT_INTEGER(status, 1, "Creating kernel copy thread")
-		// OSSetThreadName(thread, "Kernel Copier");
-		OSResumeThread(thread);
+void stopKernelCopyService() {
+	kernelCopyServiceRunning.store(false);
+	if (kernelCopyServiceThread != nullptr) {
+		delete kernelCopyServiceThread;
+		OSMemoryBarrier();
+		kernelCopyServiceThread = nullptr;
 	}
 }
 
 #define MINIMUM_KERNEL_COMPARE_LENGTH 4
 #define KERNEL_MEMORY_COMPARE_STEP_SIZE 1
+
+#include "tcpgecko/libs/kernel/syscalls.h"
 
 int kernelMemoryCompare(const char *sourceBuffer,
 						const char *destinationBuffer,

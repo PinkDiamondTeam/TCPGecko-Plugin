@@ -1,5 +1,6 @@
 #pragma once
 
+#include "code_handler_mode.h"
 #include "kernel.h"
 
 #define ENDING_ADDRESS 0x10000000
@@ -19,26 +20,13 @@ void persistAssembly(unsigned char buffer[], unsigned int size) {
 
 void executeAssembly() {
 	int startAddress = getStartAddress();
-	log_printf("[Execute assembly] Start address: %i\n", startAddress);
-	int startAddressInstruction = *(int*)startAddress;
-
-	if (startAddressInstruction != 0) {
-		void (*function)() = (void (*)()) startAddress;
-		function();
-		log_print("[Execute assembly] Executed!\n");
-	}
+	DEBUG_FUNCTION_LINE("[Execute assembly] Start address: %i", startAddress);
+	void (*function)() = (void (*)()) startAddress;
+	function();
+	DEBUG_FUNCTION_LINE("[Execute assembly] Executed!");
 }
 
 void clearAssembly() {
-	log_printf("[Clear assembly] Assembly size: %i\n", assemblySize);
-	unsigned char buffer[assemblySize];
-	log_print("[Clear assembly] Buffer allocated\n");
-	memset((void *) buffer, 0, assemblySize);
-	log_print("[Clear assembly] Memory set\n");
-	int startAddress = getStartAddress();
-	log_printf("[Clear assembly] Start address: %i\n", startAddress);
-	kernelCopyData((unsigned char *) startAddress, buffer, assemblySize);
-	log_print("[Clear assembly] Kernel copy done\n");
 	assemblySize = 0;
-	log_print("[Clear assembly] Assembly size 0\n");
+	DEBUG_FUNCTION_LINE("[Clear assembly] Assembly size 0\n");
 }

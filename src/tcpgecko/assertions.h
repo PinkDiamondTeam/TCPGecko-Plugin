@@ -1,6 +1,9 @@
 #ifndef TCPGECKO_ASSERTIONS_H
 #define TCPGECKO_ASSERTIONS_H
 
+#include <coreinit/internal.h>
+#include <coreinit/debug.h>
+
 #define ASSERT_MINIMUM_HOLDS(actual, minimum, variableName) \
 if(actual < minimum) { \
     char buffer[100] = {0}; \
@@ -16,11 +19,14 @@ if(actual > maximum) { \
 } \
 
 #define ASSERT_FUNCTION_SUCCEEDED(returnValue, functionName) \
-    if (returnValue < 0) { \
-        char buffer[100] = {0}; \
-        __os_snprintf(buffer, 100, "%s failed with return value: %i", functionName, returnValue); \
-        OSFatal(buffer); \
-    } \
+    do { \
+        const int assertionResult = (returnValue); \
+        if (assertionResult < 0) { \
+            DEBUG_FUNCTION_LINE_ERR("%s failed with return value: %i", functionName, assertionResult); \
+            ret = assertionResult; \
+            goto error; \
+        } \
+    } while (0);
 
 #define ASSERT_VALID_EFFECTIVE_ADDRESS(effectiveAddress, message) \
     if(!OSIsAddressValid((void *) effectiveAddress)) { \

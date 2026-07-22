@@ -2,5 +2,6 @@
 #define TCPGECKO_SD_CHEATS_H
 
 void considerApplyingSDCheats();
+void considerApplyingSDCheats(unsigned int startAdd);
 
 #endif

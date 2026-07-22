@@ -1,0 +1,7 @@
+#pragma once
+
+#define COMPILE_RELEASE false
+#define COMPILE_DEBUG   true
+#define TCPGECKO_DISABLED_MODE              0
+#define TCPGECKO_GENERAL_CODE_HANDLER_MODE  1
+#define TCPGECKO_LATEST_CODE_HANDLER_MODE   2
