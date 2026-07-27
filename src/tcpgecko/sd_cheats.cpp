@@ -10,6 +10,7 @@
 #include "tcpgecko/libs/fs/sd_fat_devoptab.h"
 #include "tcpgecko/libs/fs/fs_utils.h"
 #include "code_handler_mode.h"
+#include "install.h"
 #include "tcp_gecko.h"
 
 #define CODE_HANDLER_ENABLED_ADDRESS (code_handler_mode == CODE_HANDLER_MODE_GENERAL ? 0x10014CFC : 0x10014EFC)

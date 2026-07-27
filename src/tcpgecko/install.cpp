@@ -43,6 +43,10 @@ void installCodeHandler() {
 		DCFlushRange((void *) CODE_HANDLER_INSTALL_ADDRESS, (unsigned int) latestCodeHandlerLength);
 		isCodeHandlerInstalled = true;
 	}
+
+	if (isCodeHandlerInstalled) {
+		setCodeHandlerEnabled(true);
+	}
 }
 
 int install_tcpgecko() {

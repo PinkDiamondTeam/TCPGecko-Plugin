@@ -1748,6 +1748,7 @@ int startTCPGeckoThread(CThread *cThread, void *argv) {
 		cThread->setThreadPriority(TCPGeckoThreadPriority);
 
 		if (codeHandlerFunction != nullptr) {
+			setCodeHandlerEnabled(true);
 			codeHandlerFunction();
 		}
 
